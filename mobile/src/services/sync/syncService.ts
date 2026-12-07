@@ -342,13 +342,8 @@ export class SyncService {
   private static async updateLocalEntityStatus(entityType: SyncEntityType, localId: string, serverId: string): Promise<void> {
     try {
       if (entityType === 'VISIT') {
-        const visits = await StorageService.getItem<VisitRecord[]>(STORAGE_KEYS.VISITS_LOCAL, []);
-        const idx = visits.findIndex(v => v.id === localId);
-        if (idx >= 0) {
-          visits[idx].syncStatus = 'SYNCED';
-          visits[idx].serverId = serverId;
-          await StorageService.setItem(STORAGE_KEYS.VISITS_LOCAL, visits);
-        }
+        const { VisitService } = require('../visitService');
+        await VisitService.markVisitSynced(localId, serverId);
       } else if (entityType === 'POB_ORDER') {
         const orders = await StorageService.getItem<POBOrder[]>(STORAGE_KEYS.ORDERS_LOCAL, []);
         const idx = orders.findIndex(o => o.id === localId);

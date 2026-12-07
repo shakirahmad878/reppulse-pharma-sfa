@@ -802,7 +802,7 @@ export const DoctorDetailsScreen: React.FC<DoctorDetailsScreenProps> = ({
         </Card>
 
         {/* Add to Today's Visit Plan Quick Button */}
-        {doctor.todayVisitStatus !== 'COMPLETED' && (
+        {doctor.todayVisitStatus !== 'COMPLETED' && doctor.todayCompletionState !== 'PENDING_SYNC' && (
           <TouchableOpacity
             style={[
               styles.planToggleBtn,
@@ -840,8 +840,10 @@ export const DoctorDetailsScreen: React.FC<DoctorDetailsScreenProps> = ({
         <View style={styles.ctaContainer}>
           <Button
             title={
-              doctor.todayVisitStatus === 'COMPLETED'
+              doctor.todayVisitStatus === 'COMPLETED' && doctor.todayCompletionState === 'COMPLETED_CONFIRMED'
                 ? "✔ Visit Completed Today"
+                : doctor.todayCompletionState === 'PENDING_SYNC'
+                ? "⏳ Visit Queued (Pending Sync)"
                 : checkingLocation || gpsState === 'acquiring'
                 ? "📡 Acquiring GPS Satellite..."
                 : gpsState === 'error'
@@ -856,8 +858,15 @@ export const DoctorDetailsScreen: React.FC<DoctorDetailsScreenProps> = ({
             }
             disabled={checkingLocation || gpsState === 'acquiring'}
             onPress={() => {
-              if (doctor.todayVisitStatus === 'COMPLETED') {
+              if (doctor.todayVisitStatus === 'COMPLETED' && doctor.todayCompletionState === 'COMPLETED_CONFIRMED') {
                 Alert.alert('Visit Done', `You have already logged today's visit for ${doctor.name}.`);
+                return;
+              }
+              if (doctor.todayCompletionState === 'PENDING_SYNC') {
+                Alert.alert(
+                  'Visit Pending Sync',
+                  `A completed visit for ${doctor.name} is saved offline and awaiting server synchronization.`
+                );
                 return;
               }
               if (checkingLocation || gpsState === 'acquiring') {
@@ -881,7 +890,13 @@ export const DoctorDetailsScreen: React.FC<DoctorDetailsScreenProps> = ({
                 );
               }
             }}
-            variant={geofenceEval.canStartVisit && doctor.todayVisitStatus !== 'COMPLETED' ? "primary" : "secondary"}
+            variant={
+              geofenceEval.canStartVisit &&
+              doctor.todayVisitStatus !== 'COMPLETED' &&
+              doctor.todayCompletionState !== 'PENDING_SYNC'
+                ? "primary"
+                : "secondary"
+            }
           />
           {gpsState === 'error' && gpsErrorReason ? (
             <Text style={{ fontSize: 11, color: '#DC2626', textAlign: 'center', marginTop: 6 }}>

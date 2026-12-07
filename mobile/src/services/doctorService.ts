@@ -4,28 +4,58 @@ import { StorageService } from './storageService';
 import { SupabaseDbService, DoctorDeletionRequest } from './supabase/supabaseDbService';
 import { AuthService } from './authService';
 import { DivisionService } from './divisionService';
+import { VisitService } from './visitService';
+import { getBusinessDateStr } from '../utils/dateUtils';
+import {
+  DailyPlanStatusMap,
+  hydrateDoctorsWithVisits,
+  resolveCanonicalEmployeeId,
+} from '../utils/visitStatusUtils';
 
 export { DoctorDeletionRequest };
 
 export class DoctorService {
+  private static getDailyPlanKey(user?: ReturnType<typeof AuthService.getCurrentUser>, dateStr?: string): string {
+    const active = user === undefined ? AuthService.getCurrentUser() : user;
+    const emp = resolveCanonicalEmployeeId(active) || 'anon';
+    const bizDate = dateStr || getBusinessDateStr();
+    return `@REPPULSE_DAILY_PLAN_${emp}_${bizDate}`;
+  }
+
+  public static async getDailyPlanMap(): Promise<DailyPlanStatusMap> {
+    const currentUser = AuthService.getCurrentUser();
+    if (!currentUser) return {};
+    return await StorageService.getItem<DailyPlanStatusMap>(this.getDailyPlanKey(currentUser), {});
+  }
+
   public static async getDoctors(): Promise<Doctor[]> {
     const currentUser = AuthService.getCurrentUser();
     if (!currentUser) return [];
 
+    let doctors: Doctor[] = [];
     if (SupabaseDbService.isConnected()) {
       try {
         const docs = await SupabaseDbService.fetchDoctors();
         if (docs) {
-          return docs;
+          doctors = docs;
         }
       } catch (err) {
         console.warn('[DoctorService] Supabase fetch error, using local cache:', err);
       }
     }
-    const cached = await StorageService.getItem<Doctor[]>(SupabaseDbService.getDoctorsCacheKey(currentUser), []);
-    return DivisionService.isManager(currentUser)
-      ? cached
-      : cached.filter((d) => DivisionService.isDoctorAssignedToOrOwnedByEmployee(d, currentUser));
+    if (doctors.length === 0) {
+      const cached = await StorageService.getItem<Doctor[]>(SupabaseDbService.getDoctorsCacheKey(currentUser), []);
+      doctors = DivisionService.isManager(currentUser)
+        ? cached
+        : cached.filter((d) => DivisionService.isDoctorAssignedToOrOwnedByEmployee(d, currentUser));
+    }
+
+    let visits = await VisitService.getVisits();
+    if (SupabaseDbService.isConnected()) {
+      visits = await VisitService.syncFromCloud(resolveCanonicalEmployeeId(currentUser));
+    }
+    const dailyPlanMap = await this.getDailyPlanMap();
+    return hydrateDoctorsWithVisits(doctors, visits, currentUser, new Date(), dailyPlanMap);
   }
 
   public static async clearAllDoctors(): Promise<void> {
@@ -43,18 +73,21 @@ export class DoctorService {
   }
 
   public static async updateDoctorTodayStatus(id: string, status: Doctor['todayVisitStatus']): Promise<void> {
-    const doctors = await this.getDoctors();
-    const doc = doctors.find(d => d.id === id);
-    if (doc) {
-      const updates: Partial<Doctor> = {
-        todayVisitStatus: status,
-      };
-      if (status === 'COMPLETED') {
-        updates.completedVisitsThisMonth = (doc.completedVisitsThisMonth || 0) + 1;
-        updates.lastVisitDate = new Date().toISOString().split('T')[0];
-      }
-      await SupabaseDbService.updateDoctor(id, updates);
+    // Never mark COMPLETED via static doctor column; COMPLETED is derived strictly from
+    // server-confirmed VisitRecords with an explicit completion timestamp on today's IST date.
+    if (status === 'COMPLETED' || status === 'CHECKED_IN') {
+      return;
     }
+    const currentUser = AuthService.getCurrentUser();
+    if (!currentUser) return;
+    const key = this.getDailyPlanKey(currentUser);
+    const planMap = await StorageService.getItem<DailyPlanStatusMap>(key, {});
+    if (status === 'MISSED') {
+      planMap[id] = 'MISSED';
+    } else {
+      planMap[id] = 'PENDING';
+    }
+    await StorageService.setItem(key, planMap);
   }
 
   public static async addDoctor(newDoc: Partial<Doctor>): Promise<Doctor> {

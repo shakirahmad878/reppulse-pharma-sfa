@@ -850,7 +850,12 @@ export class AuthService {
   }
 
   public static async logout(): Promise<void> {
+    const prevUser = this.currentUser;
     this.currentUser = null;
+    try {
+      const { VisitService } = require('./visitService');
+      await VisitService.clearLocalVisits(prevUser);
+    } catch {}
     try {
       const { NotificationService } = require('./notificationService');
       NotificationService.resetSession();

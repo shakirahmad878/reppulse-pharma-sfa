@@ -221,7 +221,8 @@ export interface Doctor {
   monthlyVisitTarget: number;
   completedVisitsThisMonth: number;
   todayVisitStatus: 'NOT_SCHEDULED' | 'PENDING' | 'CHECKED_IN' | 'COMPLETED' | 'MISSED';
-    lastVisitDate?: string;
+  todayCompletionState?: 'NOT_COMPLETED' | 'PENDING_SYNC' | 'COMPLETED_CONFIRMED';
+  lastVisitDate?: string;
   isAssignedToMe: boolean;
   assignedToEmployeeId?: string;
   assignedToEmployeeName?: string;

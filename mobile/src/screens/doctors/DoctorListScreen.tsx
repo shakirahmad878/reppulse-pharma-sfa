@@ -622,9 +622,14 @@ export const DoctorListScreen: React.FC<DoctorListScreenProps> = ({
                     </TouchableOpacity>
 
                     {/* Quick Visit Action Button */}
-                    {item.todayVisitStatus === 'COMPLETED' ? (
+                    {item.todayVisitStatus === 'COMPLETED' && item.todayCompletionState === 'COMPLETED_CONFIRMED' ? (
                       <View style={styles.statusClosedBadge}>
                         <Text style={styles.statusClosedText}>✔ Visited</Text>
+                      </View>
+                    ) : item.todayCompletionState === 'PENDING_SYNC' ? (
+                      <View style={styles.inPlanPill}>
+                        <Ionicons name="time-outline" size={13} color="#D97706" />
+                        <Text style={[styles.inPlanPillText, { color: '#D97706' }]}>Pending Sync</Text>
                       </View>
                     ) : item.todayVisitStatus === 'PENDING' ? (
                       <TouchableOpacity

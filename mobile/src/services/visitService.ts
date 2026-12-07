@@ -1,27 +1,50 @@
-import { VisitRecord, VisitStatus } from '../types';
+import { VisitRecord, VisitStatus, UserProfile } from '../types';
 import { StorageService, STORAGE_KEYS } from './storageService';
 import { SyncService } from './sync/syncService';
-import { DoctorService } from './doctorService';
 import { SupabaseDbService } from './supabase/supabaseDbService';
+import { AuthService } from './authService';
+import { getBusinessDateStr } from '../utils/dateUtils';
+import {
+  getExplicitCompletionTimestamp,
+  isCompletedVisitOnBusinessDate,
+  resolveCanonicalEmployeeId,
+} from '../utils/visitStatusUtils';
 
 export class VisitService {
-  /**
-   * Returns all locally cached visits, sorted with newest first.
-   */
-  public static async getVisits(): Promise<VisitRecord[]> {
-    return await StorageService.getItem<VisitRecord[]>(STORAGE_KEYS.VISITS_LOCAL, []);
+  public static getVisitsStorageKey(user?: UserProfile | null): string {
+    const active = user === undefined ? AuthService.getCurrentUser() : user;
+    const canonical = resolveCanonicalEmployeeId(active);
+    return canonical ? `${STORAGE_KEYS.VISITS_LOCAL}_${canonical}` : STORAGE_KEYS.VISITS_LOCAL;
+  }
+
+  public static async clearLocalVisits(user?: UserProfile | null): Promise<void> {
+    await StorageService.removeItem(this.getVisitsStorageKey(user));
+    await StorageService.removeItem(STORAGE_KEYS.VISITS_LOCAL);
   }
 
   /**
-   * Returns visits matching today's date (YYYY-MM-DD).
+   * Returns all locally cached visits for the authenticated employee, sorted with newest first.
+   */
+  public static async getVisits(): Promise<VisitRecord[]> {
+    const currentUser = AuthService.getCurrentUser();
+    if (!currentUser) return [];
+    const key = this.getVisitsStorageKey(currentUser);
+    return await StorageService.getItem<VisitRecord[]>(key, []);
+  }
+
+  /**
+   * Returns server-confirmed completed visits matching today's Asia/Kolkata business date
+   * for the authenticated employee.
    */
   public static async getTodayVisits(): Promise<VisitRecord[]> {
-    const today = new Date().toISOString().split('T')[0];
+    const currentUser = AuthService.getCurrentUser();
+    const canonicalEmp = resolveCanonicalEmployeeId(currentUser);
+    if (!canonicalEmp) return [];
+    const today = getBusinessDateStr();
     const all = await this.getVisits();
-    return all.filter(v => {
-      const vDate = v.date || (v.checkInTimestamp ? v.checkInTimestamp.split('T')[0] : '');
-      return vDate === today;
-    });
+    return all.filter((v) =>
+      isCompletedVisitOnBusinessDate(v, canonicalEmp, today, { requireSynced: true })
+    );
   }
 
   /**
@@ -37,41 +60,54 @@ export class VisitService {
    * and enqueues for background sync.
    */
   public static async createVisit(visit: Omit<VisitRecord, 'id' | 'syncStatus'>): Promise<VisitRecord> {
+    const currentUser = AuthService.getCurrentUser();
+    const canonicalEmpId = resolveCanonicalEmployeeId(visit.employeeId || currentUser);
     const newId = 'vis_' + Date.now().toString() + '_' + Math.random().toString(36).substring(7);
     const newVisit: VisitRecord = {
       ...visit,
+      employeeId: canonicalEmpId || visit.employeeId,
       id: newId,
       syncStatus: 'PENDING',
     };
 
+    const storageKey = this.getVisitsStorageKey(currentUser);
     const visits = await this.getVisits();
     visits.unshift(newVisit);
-    await StorageService.setItem(STORAGE_KEYS.VISITS_LOCAL, visits);
-
-    // Update doctor's visit count and today status if doctor
-    if (visit.doctorId) {
-      await DoctorService.updateDoctorTodayStatus(visit.doctorId, 'COMPLETED');
-    }
+    await StorageService.setItem(storageKey, visits);
 
     // Direct real-time persistence to Supabase cloud if online
     if (SupabaseDbService.isConnected()) {
       try {
         await SupabaseDbService.recordVisit(newVisit);
         newVisit.syncStatus = 'SYNCED';
+        newVisit.serverId = newId;
         visits[0].syncStatus = 'SYNCED';
-        await StorageService.setItem(STORAGE_KEYS.VISITS_LOCAL, visits);
+        visits[0].serverId = newId;
+        await StorageService.setItem(storageKey, visits);
+        return newVisit;
       } catch (err) {
         console.warn('[VisitService] Direct Supabase push deferred to offline queue:', err);
         newVisit.syncStatus = 'PENDING';
         visits[0].syncStatus = 'PENDING';
-        await StorageService.setItem(STORAGE_KEYS.VISITS_LOCAL, visits);
+        await StorageService.setItem(storageKey, visits);
       }
     }
 
-    // Always enqueue in sync queue for background retry/resilience
+    // Enqueue ONLY when not yet synced so offline/failed visits remain pending until sync succeeds
     await SyncService.enqueue('VISIT', newVisit);
 
     return newVisit;
+  }
+
+  public static async markVisitSynced(localId: string, serverId?: string): Promise<void> {
+    const storageKey = this.getVisitsStorageKey();
+    const visits = await this.getVisits();
+    const idx = visits.findIndex((v) => v.id === localId);
+    if (idx >= 0) {
+      visits[idx].syncStatus = 'SYNCED';
+      visits[idx].serverId = serverId || localId;
+      await StorageService.setItem(storageKey, visits);
+    }
   }
 
   public static async recordVisit(visit: Omit<VisitRecord, 'id' | 'syncStatus'>): Promise<VisitRecord> {
@@ -82,12 +118,13 @@ export class VisitService {
    * Updates an existing visit's status (e.g. IN_PROGRESS, SKIPPED, MISSED, COMPLETED).
    */
   public static async updateVisitStatus(visitId: string, status: VisitStatus): Promise<boolean> {
+    const storageKey = this.getVisitsStorageKey();
     const visits = await this.getVisits();
     const idx = visits.findIndex(v => v.id === visitId);
     if (idx >= 0) {
       visits[idx].status = status;
       visits[idx].syncStatus = 'PENDING';
-      await StorageService.setItem(STORAGE_KEYS.VISITS_LOCAL, visits);
+      await StorageService.setItem(storageKey, visits);
       await SyncService.enqueue('VISIT', visits[idx]);
       return true;
     }
@@ -95,22 +132,32 @@ export class VisitService {
   }
 
   /**
-   * Fetches latest visits from Supabase cloud and merges them into local storage.
+   * Fetches latest visits from Supabase cloud and merges them into employee-scoped local storage.
    */
   public static async syncFromCloud(employeeId?: string): Promise<VisitRecord[]> {
     try {
+      const currentUser = AuthService.getCurrentUser();
+      const canonicalEmp = resolveCanonicalEmployeeId(employeeId || currentUser);
+      if (!canonicalEmp) return [];
+
       if (!SupabaseDbService.isConnected()) {
         return await this.getVisits();
       }
 
-      const cloudVisits = await SupabaseDbService.fetchVisits(employeeId);
-      if (!cloudVisits || !Array.isArray(cloudVisits) || cloudVisits.length === 0) {
+      const cloudVisits = await SupabaseDbService.fetchVisits(canonicalEmp);
+      if (!Array.isArray(cloudVisits)) {
         return await this.getVisits();
       }
 
+      const storageKey = this.getVisitsStorageKey(currentUser);
       const localVisits = await this.getVisits();
       const localMap = new Map<string, VisitRecord>();
-      localVisits.forEach(v => localMap.set(v.id, v));
+      // Preserve only un-synced local pending visits for this employee
+      localVisits.forEach((v) => {
+        if (v.syncStatus !== 'SYNCED' && resolveCanonicalEmployeeId(v.employeeId) === canonicalEmp) {
+          localMap.set(v.id, v);
+        }
+      });
 
       cloudVisits.forEach((cv: any) => {
         const id = cv.id || `vis_cloud_${cv.created_at}`;
@@ -130,9 +177,9 @@ export class VisitService {
           clinicName: cv.clinic_name || cv.doctor_name || '',
           chemistId: cv.chemist_id || undefined,
           chemistName: cv.chemist_name || undefined,
-          employeeId: cv.employee_id,
+          employeeId: resolveCanonicalEmployeeId(cv.employee_id) || cv.employee_id,
           employeeName: cv.employee_name,
-          date: cv.visit_date || (cv.timestamp ? cv.timestamp.split('T')[0] : ''),
+          date: cv.visit_date || (cv.timestamp ? getBusinessDateStr(new Date(cv.timestamp)) : ''),
           checkInTimestamp: cv.start_time || cv.timestamp || new Date().toISOString(),
           checkInLatitude: cv.latitude || 0,
           checkInLongitude: cv.longitude || 0,
@@ -158,12 +205,12 @@ export class VisitService {
       });
 
       const merged = Array.from(localMap.values()).sort((a, b) => {
-        const tA = new Date(a.checkInTimestamp || a.date).getTime();
-        const tB = new Date(b.checkInTimestamp || b.date).getTime();
+        const tA = new Date(getExplicitCompletionTimestamp(a) || a.checkInTimestamp || a.date).getTime();
+        const tB = new Date(getExplicitCompletionTimestamp(b) || b.checkInTimestamp || b.date).getTime();
         return tB - tA;
       });
 
-      await StorageService.setItem(STORAGE_KEYS.VISITS_LOCAL, merged);
+      await StorageService.setItem(storageKey, merged);
       return merged;
     } catch (err) {
       console.warn('[VisitService] syncFromCloud error:', err);

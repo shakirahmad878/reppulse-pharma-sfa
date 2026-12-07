@@ -12,6 +12,7 @@
 import { SUPABASE_CONFIG, isSupabaseConfigured } from '../../config/supabase';
 import { Doctor, UserProfile, AttendanceRecord, VisitRecord, LateLoginRequest, TourPlanRescheduleRequest, POBOrder, LocationTelemetryRecord, LocationRequestRecord } from '../../types';
 import { getBusinessDateStr } from '../../utils/dateUtils';
+import { resolveCanonicalEmployeeId } from '../../utils/visitStatusUtils';
 import { determineLocationFreshness, LocationFreshness } from '../../utils/geoUtils';
 import { StorageService, STORAGE_KEYS } from '../storageService';
 import { AuthService } from '../authService';
@@ -163,7 +164,8 @@ export class SupabaseDbService {
         tier: d.tier || 'A',
         monthlyVisitTarget: d.monthly_visit_target ?? 8,
         completedVisitsThisMonth: d.completed_visits_this_month ?? 0,
-        todayVisitStatus: (d.today_visit_status as any) || 'PENDING',
+        todayVisitStatus: 'PENDING',
+        todayCompletionState: 'NOT_COMPLETED',
         lastVisitDate: d.last_visit_date || null,
         routeId: d.route_id || 'route-cachar-01',
         latitude: d.latitude || 24.8215,
@@ -242,7 +244,7 @@ export class SupabaseDbService {
         tier: stampedDoc.tier,
         monthly_visit_target: stampedDoc.monthlyVisitTarget,
         completed_visits_this_month: stampedDoc.completedVisitsThisMonth || 0,
-        today_visit_status: stampedDoc.todayVisitStatus || 'PENDING',
+        today_visit_status: 'PENDING',
         last_visit_date: stampedDoc.lastVisitDate,
         route_id: stampedDoc.routeId,
         latitude: stampedDoc.latitude,
@@ -1315,11 +1317,15 @@ export class SupabaseDbService {
   public static async recordVisit(v: VisitRecord): Promise<void> {
     if (!this.isConnected()) return;
 
-    const visitDate = v.date || (v.checkInTimestamp ? v.checkInTimestamp.split('T')[0] : new Date().toISOString().split('T')[0]);
+    const canonicalEmpId = resolveCanonicalEmployeeId(v.employeeId || AuthService.getCurrentUser());
+    const completionOrCheckIn = v.checkOutTimestamp || v.checkInTimestamp;
+    const visitDate =
+      v.date ||
+      (completionOrCheckIn ? getBusinessDateStr(new Date(completionOrCheckIn)) : getBusinessDateStr());
     const repDistrict = (v as any).district || (v as any).territory || (v.chemistId ? 'Karimganj' : 'Cachar');
     const res = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/visits`, {
       method: 'POST',
-      headers: { ...(await this.getHeaders()), Prefer: 'resolution=merge-duplicates' },
+      headers: { ...(await this.getHeaders()), Prefer: 'resolution=ignore-duplicates' },
       body: JSON.stringify({
         id: v.id,
         customer_type: v.customerType || (v.chemistId ? 'CHEMIST' : 'DOCTOR'),
@@ -1327,7 +1333,7 @@ export class SupabaseDbService {
         doctor_name: v.doctorName || v.chemistName || 'Customer',
         chemist_id: v.chemistId || null,
         chemist_name: v.chemistName || null,
-        employee_id: v.employeeId || AuthService.getCurrentUser()?.id || '',
+        employee_id: canonicalEmpId || v.employeeId || '',
         employee_name: v.employeeName || AuthService.getCurrentUser()?.name || 'Representative',
         district: repDistrict,
         visit_date: visitDate,
@@ -1360,15 +1366,18 @@ export class SupabaseDbService {
     }
   }
 
-  public static async fetchVisits(employeeId?: string, limit: number = 100): Promise<any[]> {
+  public static async fetchVisits(employeeId?: string, limit: number = 500): Promise<any[]> {
     if (!this.isConnected()) return [];
     try {
       let url = `${SUPABASE_CONFIG.url}/rest/v1/visits?order=timestamp.desc&limit=${limit}`;
       if (employeeId && employeeId !== 'ALL') {
-        const clean = employeeId.trim();
-        const codeClean = clean.startsWith('usr-') ? clean.replace('usr-', '').toUpperCase() : clean;
-        const idClean = clean.startsWith('usr-') ? clean : `usr-${clean.toLowerCase()}`;
-        url += `&or=(employee_id.eq.${encodeURIComponent(clean)},employee_id.eq.${encodeURIComponent(codeClean)},employee_id.eq.${encodeURIComponent(idClean)},employee_name.ilike.%25${encodeURIComponent(clean)}%25)`;
+        const canonical = resolveCanonicalEmployeeId(employeeId);
+        const codeClean = canonical.startsWith('usr-') ? canonical.replace('usr-', '').toUpperCase() : canonical;
+        const refs = Array.from(new Set([canonical, codeClean].filter(Boolean)));
+        if (refs.length > 0) {
+          const inList = refs.map((r) => `employee_id.eq.${encodeURIComponent(r)}`).join(',');
+          url += `&or=(${inList})`;
+        }
       }
       const res = await fetch(url, {
         method: 'GET',

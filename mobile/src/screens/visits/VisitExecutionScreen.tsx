@@ -14,7 +14,8 @@ import { colors, typography, spacing, radius, shadows } from '../../constants/th
 import { Header } from '../../components/common/Header';
 import { Badge } from '../../components/common/Badge';
 import { VisitService } from '../../services/visitService';
-import { DoctorService } from '../../services/doctorService';
+import { getBusinessDateStr } from '../../utils/dateUtils';
+import { resolveCanonicalEmployeeId } from '../../utils/visitStatusUtils';
 import { AuthService } from '../../services/authService';
 import { OrderService } from '../../services/orderService';
 import { LocationService } from '../../services/location/locationService';
@@ -243,20 +244,20 @@ export const VisitExecutionScreen: React.FC<VisitExecutionScreenProps> = ({
     const checkInLongitude = employeeLocation.longitude;
     const checkInAccuracyMeters = employeeLocation.accuracyMeters;
 
-    await VisitService.recordVisit({
+    const createdVisit = await VisitService.recordVisit({
       customerType,
       doctorId: isDoctor ? doctor!.id : undefined,
       doctorName: isDoctor ? doctor!.name : undefined,
       clinicName: activeChamberName,
       chemistId: !isDoctor ? (chemist?.id || `chem_${chemist?.name}`) : undefined,
       chemistName: !isDoctor ? customerName : undefined,
-      employeeId: user.id,
+      employeeId: resolveCanonicalEmployeeId(user) || user.id,
       employeeName: user.name,
       accompaniedBy,
       accompaniedName: getAccompaniedName(accompaniedBy),
       routeId: isDoctor ? doctor!.routeId : chemist?.routeId,
       routeName: activeChamber.area,
-      date: new Date().toISOString().split('T')[0],
+      date: getBusinessDateStr(),
       checkInTimestamp: new Date(Date.now() - durationMinutes * 60000).toISOString(),
       clinicLatitude: activeChamberLat,
       clinicLongitude: activeChamberLng,
@@ -283,14 +284,12 @@ export const VisitExecutionScreen: React.FC<VisitExecutionScreenProps> = ({
       status: 'COMPLETED',
     });
 
-    if (isDoctor) {
-      await DoctorService.updateDoctorTodayStatus(doctor!.id, 'COMPLETED');
-    }
-
     setSubmitting(false);
     Alert.alert(
-      'Call Logged Successfully ✅',
-      `Daily Call Report (DCR) for ${customerName} has been saved and queued for sync.`,
+      createdVisit.syncStatus === 'SYNCED' ? 'Call Logged Successfully ✅' : 'Call Saved Offline ⏳',
+      createdVisit.syncStatus === 'SYNCED'
+        ? `Daily Call Report (DCR) for ${customerName} has been synced to the server.`
+        : `Daily Call Report (DCR) for ${customerName} has been queued for sync when network returns.`,
       [{ text: 'OK', onPress: onVisitComplete }]
     );
   };

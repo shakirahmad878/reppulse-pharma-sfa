@@ -23,6 +23,11 @@ import { StorageService, STORAGE_KEYS } from '../../services/storageService';
 import { SupabaseDbService } from '../../services/supabase/supabaseDbService';
 import { AuthService } from '../../services/authService';
 import { DivisionService, DivisionType, DIVISIONS } from '../../services/divisionService';
+import { getBusinessDateStr } from '../../utils/dateUtils';
+import {
+  isCompletedVisitOnBusinessDate,
+  resolveCanonicalEmployeeId,
+} from '../../utils/visitStatusUtils';
 import { Doctor, VisitRecord, Chemist } from '../../types';
 
 type CategoryFilter = 'ALL' | 'DOCTORS' | 'CHEMISTS';
@@ -139,12 +144,15 @@ export const VisitListScreen: React.FC<VisitListScreenProps> = ({
 
   // Build unified customer items with status
   const unifiedItems = useMemo((): UnifiedCustomerItem[] => {
-    const todayStr = new Date().toISOString().split('T')[0];
+    const todayStr = getBusinessDateStr();
+    const canonicalEmp = resolveCanonicalEmployeeId(currentUser);
     const todayVisitMap = new Map<string, VisitRecord>();
 
     visits.forEach(v => {
-      const vDate = v.date || (v.checkInTimestamp ? v.checkInTimestamp.split('T')[0] : '');
-      if (vDate === todayStr) {
+      if (
+        isCompletedVisitOnBusinessDate(v, canonicalEmp, todayStr, { requireSynced: true }) ||
+        isCompletedVisitOnBusinessDate(v, canonicalEmp, todayStr, { requireSynced: false })
+      ) {
         if (v.doctorId) todayVisitMap.set(v.doctorId, v);
         if (v.chemistId) todayVisitMap.set(v.chemistId, v);
       }
@@ -174,9 +182,10 @@ export const VisitListScreen: React.FC<VisitListScreenProps> = ({
     // Map Doctors
     authorizedDocs.forEach(doc => {
       const todayVisit = todayVisitMap.get(doc.id);
-      const calculatedStatus: UnifiedCustomerItem['todayStatus'] = todayVisit
-        ? (todayVisit.status === 'COMPLETED' ? 'COMPLETED' : 'PENDING')
-        : 'PENDING';
+      const calculatedStatus: UnifiedCustomerItem['todayStatus'] =
+        todayVisit && todayVisit.status === 'COMPLETED' && todayVisit.syncStatus === 'SYNCED'
+          ? 'COMPLETED'
+          : 'PENDING';
 
       items.push({
         id: doc.id,
@@ -197,9 +206,10 @@ export const VisitListScreen: React.FC<VisitListScreenProps> = ({
     divisionScopedChemists.forEach(chem => {
       const chemId = chem.id || `chem_${chem.name}`;
       const todayVisit = todayVisitMap.get(chemId);
-      const calculatedStatus: UnifiedCustomerItem['todayStatus'] = todayVisit
-        ? (todayVisit.status === 'COMPLETED' ? 'COMPLETED' : 'PENDING')
-        : 'PENDING';
+      const calculatedStatus: UnifiedCustomerItem['todayStatus'] =
+        todayVisit && todayVisit.status === 'COMPLETED' && todayVisit.syncStatus === 'SYNCED'
+          ? 'COMPLETED'
+          : 'PENDING';
 
       items.push({
         id: chemId,

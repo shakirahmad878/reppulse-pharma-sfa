@@ -62,3 +62,18 @@ export function isTodayInBusinessTz(isoTimestampOrDateStr: string): boolean {
   }
 }
 
+/**
+ * Returns the exact UTC ISO-8601 [startIso, endIso) bounds for a given Asia/Kolkata business date.
+ */
+export function getBusinessDayUtcRange(businessDateStr: string = getBusinessDateStr()): {
+  startIso: string;
+  endIso: string;
+} {
+  const start = new Date(`${businessDateStr}T00:00:00.000+05:30`);
+  const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
+  return {
+    startIso: start.toISOString(),
+    endIso: end.toISOString(),
+  };
+}
+

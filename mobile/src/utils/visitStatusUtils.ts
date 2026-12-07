@@ -10,7 +10,7 @@ export type DailyPlanStatusMap = Record<string, 'PENDING' | 'MISSED'>;
  * Avoids fuzzy name matching; normalizes `NLCL-0004` and `usr-NLCL-0004` to `usr-nlcl-0004`.
  */
 export function resolveCanonicalEmployeeId(
-  userOrId: Pick<UserProfile, 'id' | 'employeeCode'> | string | null | undefined
+  userOrId: Partial<Pick<UserProfile, 'id' | 'employeeCode'>> | string | null | undefined
 ): string {
   if (!userOrId) return '';
   if (typeof userOrId === 'string') {

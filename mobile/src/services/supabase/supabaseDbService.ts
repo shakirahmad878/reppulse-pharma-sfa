@@ -1366,25 +1366,67 @@ export class SupabaseDbService {
     }
   }
 
-  public static async fetchVisits(employeeId?: string, limit: number = 500): Promise<any[]> {
+  public static async fetchVisits(
+    employeeId?: string,
+    limit: number = 500,
+    options?: { startDate?: string; endDate?: string; paginateAll?: boolean }
+  ): Promise<any[]> {
     if (!this.isConnected()) return [];
     try {
-      let url = `${SUPABASE_CONFIG.url}/rest/v1/visits?order=timestamp.desc&limit=${limit}`;
+      let baseUrl = `${SUPABASE_CONFIG.url}/rest/v1/visits?order=timestamp.desc`;
       if (employeeId && employeeId !== 'ALL') {
         const canonical = resolveCanonicalEmployeeId(employeeId);
         const codeClean = canonical.startsWith('usr-') ? canonical.replace('usr-', '').toUpperCase() : canonical;
         const refs = Array.from(new Set([canonical, codeClean].filter(Boolean)));
         if (refs.length > 0) {
           const inList = refs.map((r) => `employee_id.eq.${encodeURIComponent(r)}`).join(',');
-          url += `&or=(${inList})`;
+          baseUrl += `&or=(${inList})`;
         }
       }
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: await this.getHeaders(),
-      });
-      if (!res.ok) return [];
-      return await res.json();
+      if (options?.startDate) {
+        baseUrl += `&visit_date=gte.${encodeURIComponent(options.startDate)}`;
+      }
+      if (options?.endDate) {
+        baseUrl += `&visit_date=lte.${encodeURIComponent(options.endDate)}`;
+      }
+
+      if (!options?.paginateAll) {
+        const res = await fetch(`${baseUrl}&limit=${limit}`, {
+          method: 'GET',
+          headers: await this.getHeaders(),
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data) ? data : [];
+      }
+
+      const pageSize = Math.min(Math.max(limit || 500, 1), 500);
+      const allRows: any[] = [];
+      const seenIds = new Set<string>();
+      let offset = 0;
+      const MAX_PAGES = 100;
+
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const res = await fetch(`${baseUrl}&limit=${pageSize}&offset=${offset}`, {
+          method: 'GET',
+          headers: await this.getHeaders(),
+        });
+        if (!res.ok) break;
+        const batch = await res.json();
+        if (!Array.isArray(batch) || batch.length === 0) break;
+
+        for (const row of batch) {
+          const rowId = row?.id;
+          if (rowId && seenIds.has(rowId)) continue;
+          if (rowId) seenIds.add(rowId);
+          allRows.push(row);
+        }
+
+        if (batch.length < pageSize) break;
+        offset += batch.length;
+      }
+
+      return allRows;
     } catch (err) {
       console.warn('[Supabase] fetchVisits error:', err);
       return [];

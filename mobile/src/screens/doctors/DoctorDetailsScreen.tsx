@@ -120,12 +120,18 @@ export const DoctorDetailsScreen: React.FC<DoctorDetailsScreenProps> = ({
   useEffect(() => {
     isMountedRef.current = true;
     setCurrentUser(AuthService.getCurrentUser());
-    loadDoctor();
+
+    const init = async () => {
+      await loadDoctor();
+      try {
+        const v = await VisitService.getVisitsForCustomer(doctorId);
+        if (isMountedRef.current) setPastVisits(v || []);
+      } catch {}
+    };
+    init();
+
     EmployeeService.getEmployees().then(emps => {
       if (isMountedRef.current && emps && emps.length > 0) setEmployeesList(emps);
-    }).catch(() => {});
-    VisitService.getVisitsForCustomer(doctorId).then(v => {
-      if (isMountedRef.current) setPastVisits(v || []);
     }).catch(() => {});
     return () => {
       isMountedRef.current = false;

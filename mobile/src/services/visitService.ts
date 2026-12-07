@@ -3,6 +3,7 @@ import { StorageService, STORAGE_KEYS } from './storageService';
 import { SyncService } from './sync/syncService';
 import { SupabaseDbService } from './supabase/supabaseDbService';
 import { AuthService } from './authService';
+import { DivisionService } from './divisionService';
 import { getBusinessDateStr } from '../utils/dateUtils';
 import {
   getExplicitCompletionTimestamp,
@@ -12,6 +13,7 @@ import {
 
 export class VisitService {
   private static inFlightVisitKeys = new Set<string>();
+  private static inFlightSyncByKey = new Map<string, Promise<VisitRecord[]>>();
 
   public static getVisitsStorageKey(user?: UserProfile | null): string {
     const active = user === undefined ? AuthService.getCurrentUser() : user;
@@ -49,12 +51,127 @@ export class VisitService {
     );
   }
 
+  private static mapCloudVisitRow(cv: any): VisitRecord {
+    return {
+      id: cv.id,
+      serverId: cv.id,
+      customerType: cv.customer_type || (cv.chemist_id ? 'CHEMIST' : 'DOCTOR'),
+      doctorId: cv.doctor_id || '',
+      doctorName: cv.doctor_name || '',
+      clinicName: cv.clinic_name || cv.doctor_name || '',
+      chemistId: cv.chemist_id || undefined,
+      chemistName: cv.chemist_name || undefined,
+      employeeId: resolveCanonicalEmployeeId(cv.employee_id) || cv.employee_id,
+      employeeName: cv.employee_name,
+      date: cv.visit_date || (cv.timestamp ? getBusinessDateStr(new Date(cv.timestamp)) : ''),
+      checkInTimestamp: cv.start_time || cv.timestamp || new Date().toISOString(),
+      checkInLatitude: cv.latitude || 0,
+      checkInLongitude: cv.longitude || 0,
+      checkInAccuracyMeters: 10,
+      checkInDistanceMeters: cv.distance_meters || 0,
+      isGeofenceVerified: cv.is_geofence_verified ?? true,
+      checkOutTimestamp: cv.end_time || undefined,
+      visitDurationMinutes: cv.duration_minutes || 0,
+      visitObjective: cv.visit_objective || undefined,
+      accompaniedBy: cv.accompanied_by || undefined,
+      discussionNotes: cv.notes || '',
+      productsDiscussed: Array.isArray(cv.products_discussed) ? cv.products_discussed : [],
+      samplesDistributed: Array.isArray(cv.samples_given) ? cv.samples_given : [],
+      doctorFeedback: cv.feedback || cv.notes || '',
+      nextFollowUpDate: cv.next_visit_date || undefined,
+      pobAmount: cv.pob_amount ? Number(cv.pob_amount) : 0,
+      isUnplanned: cv.is_unplanned ?? false,
+      status: cv.status || 'COMPLETED',
+      syncStatus: 'SYNCED',
+    };
+  }
+
+  private static sortVisitsNewestFirst(visits: VisitRecord[]): VisitRecord[] {
+    return [...visits].sort((a, b) => {
+      const tA = new Date(getExplicitCompletionTimestamp(a) || a.checkInTimestamp || a.date || 0).getTime();
+      const tB = new Date(getExplicitCompletionTimestamp(b) || b.checkInTimestamp || b.date || 0).getTime();
+      return tB - tA;
+    });
+  }
+
   /**
-   * Returns past visits for a specific customer (Doctor or Chemist/Firm)
+   * Returns merged local + cloud visits for view screens.
+   * For managers, fetches team visits permitted by RLS without writing other employees' records
+   * into the active user's local cache. For MRs, syncs and caches only the active employee's visits.
+   */
+  public static async getMergedVisitsForView(isManager: boolean): Promise<VisitRecord[]> {
+    const currentUser = AuthService.getCurrentUser();
+    if (!currentUser) return [];
+    const canonicalEmp = resolveCanonicalEmployeeId(currentUser);
+    const localVisits = await this.getVisits();
+
+    if (!SupabaseDbService.isConnected()) {
+      return this.sortVisitsNewestFirst(localVisits);
+    }
+
+    if (!isManager) {
+      return await this.syncFromCloud(canonicalEmp);
+    }
+
+    try {
+      const cloudVisits = await SupabaseDbService.fetchVisits('ALL', 500, { paginateAll: true });
+      if (!Array.isArray(cloudVisits)) {
+        return this.sortVisitsNewestFirst(localVisits);
+      }
+      const mergedMap = new Map<string, VisitRecord>();
+      localVisits.forEach((v) => {
+        if (v.syncStatus !== 'SYNCED') {
+          mergedMap.set(v.id, v);
+        }
+      });
+      cloudVisits.forEach((cv: any) => {
+        const id = cv.id || `vis_cloud_${cv.created_at}`;
+        const existing = mergedMap.get(id);
+        if (existing && existing.syncStatus === 'PENDING') return;
+        mergedMap.set(id, this.mapCloudVisitRow(cv));
+      });
+      localVisits.forEach((v) => {
+        if (!mergedMap.has(v.id)) {
+          mergedMap.set(v.id, v);
+        }
+      });
+      return this.sortVisitsNewestFirst(Array.from(mergedMap.values()));
+    } catch (err) {
+      console.warn('[VisitService] getMergedVisitsForView fallback to local:', err);
+      return this.sortVisitsNewestFirst(localVisits);
+    }
+  }
+
+  /**
+   * Returns past visits for a specific customer (Doctor or Chemist/Firm),
+   * merging local pending records with cloud history without leaking cross-employee cache.
    */
   public static async getVisitsForCustomer(customerId: string): Promise<VisitRecord[]> {
-    const all = await this.getVisits();
-    return all.filter(v => v.doctorId === customerId || v.chemistId === customerId);
+    const currentUser = AuthService.getCurrentUser();
+    const isManager = DivisionService.isManager(currentUser);
+    const canonicalEmp = resolveCanonicalEmployeeId(currentUser);
+
+    const localVisits = await this.getVisits();
+    let merged = localVisits;
+
+    if (SupabaseDbService.isConnected()) {
+      try {
+        merged = await this.getMergedVisitsForView(isManager);
+      } catch (err) {
+        console.warn('[VisitService] getVisitsForCustomer cloud sync fallback:', err);
+      }
+    }
+
+    return this.sortVisitsNewestFirst(
+      merged.filter((v) => {
+        const matchesCustomer = v.doctorId === customerId || v.chemistId === customerId;
+        if (!matchesCustomer) return false;
+        if (!isManager && canonicalEmp) {
+          return resolveCanonicalEmployeeId(v.employeeId) === canonicalEmp;
+        }
+        return true;
+      })
+    );
   }
 
   /**
@@ -174,86 +291,60 @@ export class VisitService {
    * Fetches latest visits from Supabase cloud and merges them into employee-scoped local storage.
    */
   public static async syncFromCloud(employeeId?: string): Promise<VisitRecord[]> {
-    try {
-      const currentUser = AuthService.getCurrentUser();
-      const canonicalEmp = resolveCanonicalEmployeeId(employeeId || currentUser);
-      if (!canonicalEmp) return [];
+    const currentUser = AuthService.getCurrentUser();
+    const canonicalEmp = resolveCanonicalEmployeeId(employeeId || currentUser);
+    if (!canonicalEmp) return [];
 
-      if (!SupabaseDbService.isConnected()) {
-        return await this.getVisits();
-      }
-
-      const cloudVisits = await SupabaseDbService.fetchVisits(canonicalEmp);
-      if (!Array.isArray(cloudVisits)) {
-        return await this.getVisits();
-      }
-
-      const storageKey = this.getVisitsStorageKey(currentUser);
-      const localVisits = await this.getVisits();
-      const localMap = new Map<string, VisitRecord>();
-      // Preserve only un-synced local pending visits for this employee
-      localVisits.forEach((v) => {
-        if (v.syncStatus !== 'SYNCED' && resolveCanonicalEmployeeId(v.employeeId) === canonicalEmp) {
-          localMap.set(v.id, v);
-        }
-      });
-
-      cloudVisits.forEach((cv: any) => {
-        const id = cv.id || `vis_cloud_${cv.created_at}`;
-        const existing = localMap.get(id);
-
-        // Do not overwrite un-synced local changes
-        if (existing && existing.syncStatus === 'PENDING') {
-          return;
-        }
-
-        const mapped: VisitRecord = {
-          id: cv.id,
-          serverId: cv.id,
-          customerType: cv.customer_type || (cv.chemist_id ? 'CHEMIST' : 'DOCTOR'),
-          doctorId: cv.doctor_id || '',
-          doctorName: cv.doctor_name || '',
-          clinicName: cv.clinic_name || cv.doctor_name || '',
-          chemistId: cv.chemist_id || undefined,
-          chemistName: cv.chemist_name || undefined,
-          employeeId: resolveCanonicalEmployeeId(cv.employee_id) || cv.employee_id,
-          employeeName: cv.employee_name,
-          date: cv.visit_date || (cv.timestamp ? getBusinessDateStr(new Date(cv.timestamp)) : ''),
-          checkInTimestamp: cv.start_time || cv.timestamp || new Date().toISOString(),
-          checkInLatitude: cv.latitude || 0,
-          checkInLongitude: cv.longitude || 0,
-          checkInAccuracyMeters: 10,
-          checkInDistanceMeters: cv.distance_meters || 0,
-          isGeofenceVerified: cv.is_geofence_verified ?? true,
-          checkOutTimestamp: cv.end_time || undefined,
-          visitDurationMinutes: cv.duration_minutes || 0,
-          visitObjective: cv.visit_objective || undefined,
-          accompaniedBy: cv.accompanied_by || undefined,
-          discussionNotes: cv.notes || '',
-          productsDiscussed: Array.isArray(cv.products_discussed) ? cv.products_discussed : [],
-          samplesDistributed: Array.isArray(cv.samples_given) ? cv.samples_given : [],
-          doctorFeedback: cv.feedback || cv.notes || '',
-          nextFollowUpDate: cv.next_visit_date || undefined,
-          pobAmount: cv.pob_amount ? Number(cv.pob_amount) : 0,
-          isUnplanned: cv.is_unplanned ?? false,
-          status: cv.status || 'COMPLETED',
-          syncStatus: 'SYNCED',
-        };
-
-        localMap.set(id, mapped);
-      });
-
-      const merged = Array.from(localMap.values()).sort((a, b) => {
-        const tA = new Date(getExplicitCompletionTimestamp(a) || a.checkInTimestamp || a.date).getTime();
-        const tB = new Date(getExplicitCompletionTimestamp(b) || b.checkInTimestamp || b.date).getTime();
-        return tB - tA;
-      });
-
-      await StorageService.setItem(storageKey, merged);
-      return merged;
-    } catch (err) {
-      console.warn('[VisitService] syncFromCloud error:', err);
-      return await this.getVisits();
+    const inflight = this.inFlightSyncByKey.get(canonicalEmp);
+    if (inflight) {
+      return inflight;
     }
+
+    const syncPromise = (async () => {
+      try {
+        if (!SupabaseDbService.isConnected()) {
+          return await this.getVisits();
+        }
+
+        const cloudVisits = await SupabaseDbService.fetchVisits(canonicalEmp, 500, { paginateAll: true });
+        if (!Array.isArray(cloudVisits)) {
+          return await this.getVisits();
+        }
+
+        const storageKey = this.getVisitsStorageKey(currentUser);
+        const localVisits = await this.getVisits();
+        const localMap = new Map<string, VisitRecord>();
+        // Preserve only un-synced local pending visits for this employee
+        localVisits.forEach((v) => {
+          if (v.syncStatus !== 'SYNCED' && resolveCanonicalEmployeeId(v.employeeId) === canonicalEmp) {
+            localMap.set(v.id, v);
+          }
+        });
+
+        cloudVisits.forEach((cv: any) => {
+          const id = cv.id || `vis_cloud_${cv.created_at}`;
+          const existing = localMap.get(id);
+
+          // Do not overwrite un-synced local changes
+          if (existing && existing.syncStatus === 'PENDING') {
+            return;
+          }
+
+          localMap.set(id, this.mapCloudVisitRow(cv));
+        });
+
+        const merged = this.sortVisitsNewestFirst(Array.from(localMap.values()));
+        await StorageService.setItem(storageKey, merged);
+        return merged;
+      } catch (err) {
+        console.warn('[VisitService] syncFromCloud error:', err);
+        return await this.getVisits();
+      } finally {
+        this.inFlightSyncByKey.delete(canonicalEmp);
+      }
+    })();
+
+    this.inFlightSyncByKey.set(canonicalEmp, syncPromise);
+    return syncPromise;
   }
 }

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   View,
   Text,
@@ -43,6 +43,15 @@ import { DivisionService } from '../../services/divisionService';
 import { SupabaseDbService } from '../../services/supabase/supabaseDbService';
 import { DoctorService } from '../../services/doctorService';
 import { VisitService } from '../../services/visitService';
+import { getBusinessDateStr, getBusinessTimeStr } from '../../utils/dateUtils';
+import { resolveCanonicalEmployeeId } from '../../utils/visitStatusUtils';
+import {
+  computeMonthlyDcrSummary,
+  getMonthDateBounds,
+  MonthlyDcrDateGroup,
+  MonthlyDcrEmployeeGroup,
+  MonthlyDcrVisitItem,
+} from '../../utils/monthlyDcrUtils';
 import { StorageService, STORAGE_KEYS } from '../../services/storageService';
 import { SyncService } from '../../services/sync/syncService';
 import { TourPlanComplianceService, TourPlanComplianceResult } from '../../services/tourPlanComplianceService';
@@ -2003,9 +2012,10 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
   const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
   const years = ['2025', '2026', '2027'];
 
-  const currentMonthIdx = new Date().getMonth();
-  const currentMonthName = months[currentMonthIdx] || 'November';
-  const currentYearStr = new Date().getFullYear().toString();
+  const todayBizParts = getBusinessDateStr().split('-');
+  const currentYearStr = todayBizParts[0] || new Date().getFullYear().toString();
+  const currentMonthIdx = Math.max(0, (parseInt(todayBizParts[1] || '1', 10) || 1) - 1);
+  const currentMonthName = months[currentMonthIdx] || 'December';
 
   const currentUser = AuthService.getCurrentUser();
   const isExecutiveOrManager =
@@ -2031,13 +2041,19 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
 
   // Live Dynamic State (Zero Hardcoded Mock Data)
   const [loadingSummary, setLoadingSummary] = useState(false);
-  const [doctorCallsCount, setDoctorCallsCount] = useState<number>(0);
-  const [chemistCallsCount, setChemistCallsCount] = useState<number>(0);
-  const [hospitalCallsCount, setHospitalCallsCount] = useState<number>(0);
-  const [totalPobAmount, setTotalPobAmount] = useState<number>(0);
-  const [doctorPobAmount, setDoctorPobAmount] = useState<number>(0);
-  const [chemistPobAmount, setChemistPobAmount] = useState<number>(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [rawMonthVisits, setRawMonthVisits] = useState<any[]>([]);
   const [tourPlanStatus, setTourPlanStatus] = useState<'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED'>('NOT_SUBMITTED');
+
+  // Functional Combined Filters
+  const [filterCustomerType, setFilterCustomerType] = useState<'ALL' | 'DOCTOR' | 'CHEMIST'>('ALL');
+  const [filterSearch, setFilterSearch] = useState<string>('');
+  const [filterFromDate, setFilterFromDate] = useState<string>('');
+  const [filterToDate, setFilterToDate] = useState<string>('');
+  const [filterStatus, setFilterStatus] = useState<string>('ALL');
+  const [filterObjective, setFilterObjective] = useState<string>('ALL');
+  const [filtersExpanded, setFiltersExpanded] = useState<boolean>(true);
 
   useEffect(() => {
     EmployeeService.getEmployees().then(list => {
@@ -2050,92 +2066,105 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
   const loadMonthlySummaryData = async (agent: typeof selectedAgent, month: string, year: string) => {
     try {
       setLoadingSummary(true);
+      setLoadError(null);
       const monthIdx = months.indexOf(month); // 0-11
       const monthNum = monthIdx + 1; // 1-12
-      const yearNum = parseInt(year, 10) || new Date().getFullYear();
+      const yearNum = parseInt(year, 10) || parseInt(currentYearStr, 10);
 
+      const isAllSelected = isExecutiveOrManager && agent.id === 'ALL';
       const cleanCode = (agent.employeeCode || agent.id || '').trim();
+      const canonicalAgentId = isAllSelected ? 'ALL' : (resolveCanonicalEmployeeId(agent) || cleanCode);
+      const canonicalCurrentUserId = resolveCanonicalEmployeeId(currentUser);
+      const { startDate, endDate } = getMonthDateBounds(yearNum, monthIdx);
 
-      // 1. Fetch Visits from Supabase Cloud and Local Storage
+      // 1. Fetch ALL Visits for the selected month/agent from Supabase Cloud using pagination
       let cloudVisits: any[] = [];
       try {
-        cloudVisits = await SupabaseDbService.fetchVisits(cleanCode, 100);
-      } catch (e) {
+        cloudVisits = await SupabaseDbService.fetchVisits(canonicalAgentId, 500, {
+          startDate,
+          endDate,
+          paginateAll: true,
+        });
+      } catch (e: any) {
         console.warn('fetchVisits err in summary:', e);
+        setLoadError('Unable to reach server. Showing locally cached records if available.');
       }
 
-      const localVisits = await VisitService.getVisits();
       const visitMap = new Map<string, any>();
-      cloudVisits.forEach(v => visitMap.set(v.id, v));
-      localVisits.forEach(v => {
-        if (!visitMap.has(v.id)) {
-          visitMap.set(v.id, {
-            id: v.id,
-            customer_type: v.customerType,
-            doctor_id: v.doctorId,
-            chemist_id: v.chemistId,
-            employee_id: v.employeeId,
-            employee_name: v.employeeName,
-            visit_date: v.date,
-            timestamp: v.checkInTimestamp,
-            pob_amount: v.pobAmount,
-            status: v.status,
-          });
+      const shouldMergeLocal =
+        isAllSelected || (canonicalCurrentUserId && canonicalCurrentUserId === canonicalAgentId);
+
+      if (shouldMergeLocal) {
+        const localVisits = await VisitService.getVisits();
+        localVisits.forEach((v) => {
+          if (v.syncStatus !== 'SYNCED') {
+            visitMap.set(v.id, {
+              id: v.id,
+              customer_type: v.customerType,
+              doctor_id: v.doctorId,
+              doctor_name: v.doctorName,
+              chemist_id: v.chemistId,
+              chemist_name: v.chemistName,
+              employee_id: v.employeeId,
+              employee_name: v.employeeName,
+              visit_date: v.date,
+              timestamp: v.checkInTimestamp,
+              start_time: v.checkInTimestamp,
+              end_time: v.checkOutTimestamp,
+              duration_minutes: v.visitDurationMinutes,
+              visit_objective: v.visitObjective,
+              products_discussed: v.productsDiscussed,
+              notes: v.doctorFeedback || v.discussionNotes,
+              pob_amount: v.pobAmount,
+              status: v.status,
+              dcr_id: null,
+            });
+          }
+        });
+      }
+
+      cloudVisits.forEach((v) => {
+        if (v?.id && !visitMap.has(v.id)) {
+          visitMap.set(v.id, v);
         }
       });
 
-      const allVisits = Array.from(visitMap.values());
-      
-      // Filter for selected employee and selected month/year
-      const monthVisits = allVisits.filter(v => {
-        const empMatch = (v.employee_id || '').toLowerCase().includes(cleanCode.toLowerCase()) ||
-                         (v.employee_name || '').toLowerCase().includes((agent.name || '').toLowerCase());
-        if (!empMatch && cleanCode) return false;
+      if (shouldMergeLocal) {
+        const localVisits = await VisitService.getVisits();
+        localVisits.forEach((v) => {
+          if (!visitMap.has(v.id)) {
+            visitMap.set(v.id, {
+              id: v.id,
+              customer_type: v.customerType,
+              doctor_id: v.doctorId,
+              doctor_name: v.doctorName,
+              chemist_id: v.chemistId,
+              chemist_name: v.chemistName,
+              employee_id: v.employeeId,
+              employee_name: v.employeeName,
+              visit_date: v.date,
+              timestamp: v.checkInTimestamp,
+              start_time: v.checkInTimestamp,
+              end_time: v.checkOutTimestamp,
+              duration_minutes: v.visitDurationMinutes,
+              visit_objective: v.visitObjective,
+              products_discussed: v.productsDiscussed,
+              notes: v.doctorFeedback || v.discussionNotes,
+              pob_amount: v.pobAmount,
+              status: v.status,
+              dcr_id: null,
+            });
+          }
+        });
+      }
 
-        const dateStr = v.visit_date || v.timestamp || '';
-        if (!dateStr) return false;
-        try {
-          const d = new Date(dateStr);
-          return d.getMonth() === monthIdx && d.getFullYear() === yearNum;
-        } catch {
-          return false;
-        }
-      });
+      setRawMonthVisits(Array.from(visitMap.values()));
 
-      let docCalls = 0;
-      let chemCalls = 0;
-      let hospCalls = 0;
-      let docPob = 0;
-      let chemPob = 0;
-
-      monthVisits.forEach(v => {
-        const type = (v.customer_type || (v.chemist_id ? 'CHEMIST' : 'DOCTOR')).toUpperCase();
-        const pob = Number(v.pob_amount) || 0;
-        if (type === 'DOCTOR') {
-          docCalls++;
-          docPob += pob;
-        } else if (type === 'CHEMIST' || type === 'STOCKIST') {
-          chemCalls++;
-          chemPob += pob;
-        } else if (type === 'HOSPITAL') {
-          hospCalls++;
-        } else {
-          docCalls++;
-          docPob += pob;
-        }
-      });
-
-      setDoctorCallsCount(docCalls);
-      setChemistCallsCount(chemCalls);
-      setHospitalCallsCount(hospCalls);
-      setDoctorPobAmount(docPob);
-      setChemistPobAmount(chemPob);
-      setTotalPobAmount(docPob + chemPob);
-
-      // 2. Fetch Live Tour Plan status for this agent in this month/year
+      // 2. Fetch Live Tour Plan status for selected agent (or current user when ALL)
       let tpStatus: 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED' = 'NOT_SUBMITTED';
       try {
-        const plans = await SupabaseDbService.fetchTourPlans(cleanCode, monthNum, yearNum);
+        const tpEmpCode = isAllSelected ? (currentUser?.employeeCode || cleanCode) : cleanCode;
+        const plans = await SupabaseDbService.fetchTourPlans(tpEmpCode, monthNum, yearNum);
         if (plans && Object.keys(plans).length > 0) {
           const values = Object.values(plans);
           const hasPending = values.some((p: any) => p.status === 'PENDING' || p.status === 'SUBMITTED');
@@ -2154,8 +2183,9 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
       }
 
       setTourPlanStatus(tpStatus);
-    } catch (err) {
+    } catch (err: any) {
       console.warn('loadMonthlySummaryData err:', err);
+      setLoadError(err?.message || 'Failed to load monthly DCR data.');
     } finally {
       setLoadingSummary(false);
     }
@@ -2164,6 +2194,57 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
   useEffect(() => {
     loadMonthlySummaryData(selectedAgent, selectedMonth, selectedYear);
   }, [selectedAgent, selectedMonth, selectedYear]);
+
+  const handleRefreshSummary = async () => {
+    setRefreshing(true);
+    await loadMonthlySummaryData(selectedAgent, selectedMonth, selectedYear);
+    setRefreshing(false);
+  };
+
+  const monthIdx = Math.max(0, months.indexOf(selectedMonth));
+  const yearNum = parseInt(selectedYear, 10) || parseInt(currentYearStr, 10);
+
+  const filteredSummary = useMemo(() => {
+    const empTarget = isExecutiveOrManager && selectedAgent.id === 'ALL' ? 'ALL' : selectedAgent;
+    return computeMonthlyDcrSummary(rawMonthVisits, empTarget, yearNum, monthIdx, {
+      employeeId: isExecutiveOrManager && selectedAgent.id === 'ALL' ? 'ALL' : undefined,
+      customerType: filterCustomerType,
+      searchQuery: filterSearch,
+      fromDate: filterFromDate,
+      toDate: filterToDate,
+      status: filterStatus,
+      objective: filterObjective,
+    });
+  }, [
+    rawMonthVisits,
+    selectedAgent,
+    isExecutiveOrManager,
+    yearNum,
+    monthIdx,
+    filterCustomerType,
+    filterSearch,
+    filterFromDate,
+    filterToDate,
+    filterStatus,
+    filterObjective,
+  ]);
+
+  const activeFilterCount =
+    (filterCustomerType !== 'ALL' ? 1 : 0) +
+    (filterSearch.trim() ? 1 : 0) +
+    (filterFromDate.trim() ? 1 : 0) +
+    (filterToDate.trim() ? 1 : 0) +
+    (filterStatus !== 'ALL' ? 1 : 0) +
+    (filterObjective !== 'ALL' ? 1 : 0);
+
+  const handleClearAllFilters = () => {
+    setFilterCustomerType('ALL');
+    setFilterSearch('');
+    setFilterFromDate('');
+    setFilterToDate('');
+    setFilterStatus('ALL');
+    setFilterObjective('ALL');
+  };
 
   const handleAgentClick = () => {
     if (!isExecutiveOrManager) {
@@ -2187,8 +2268,13 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
 
   return (
     <SafeAreaView style={styles.container}>
-      <Header title="Monthly Summary" subtitle="Live Territory Performance (Zero Mock Data)" showBack onBack={onBack} />
-      
+      <Header
+        title="Monthly DCR Report"
+        subtitle={`${selectedMonth} ${selectedYear} • ${selectedAgent.id === 'ALL' ? 'All Representatives' : selectedAgent.name}`}
+        showBack
+        onBack={onBack}
+      />
+
       {/* Role Authority Banner */}
       <View style={styles.authBadgeBanner}>
         <Text style={styles.authBadgeLabel}>Current Authority:</Text>
@@ -2204,14 +2290,83 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
         </View>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Month, Year & User Selector Card */}
+      <ScrollView
+        contentContainerStyle={styles.scrollContent}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={handleRefreshSummary} />}
+      >
+        {/* 1. Summary Metric Cards (Calculated from currently filtered dataset) */}
+        <View style={styles.gaugesContainer}>
+          <View style={styles.gaugeCard}>
+            <View style={styles.circleDial}>
+              <Text style={styles.dialCount}>{filteredSummary.totalCalls}</Text>
+              <Text style={styles.dialLabel}>Total Calls</Text>
+            </View>
+          </View>
+          <View style={styles.gaugeCard}>
+            <View style={styles.circleDial}>
+              <Text style={styles.dialCount}>{filteredSummary.completedCalls}</Text>
+              <Text style={styles.dialLabel}>Completed</Text>
+            </View>
+          </View>
+          <View style={styles.gaugeCard}>
+            <View style={styles.circleDial}>
+              <Text style={styles.dialCount}>{filteredSummary.doctorCallsCount}</Text>
+              <Text style={styles.dialLabel}>Doctor</Text>
+            </View>
+          </View>
+          <View style={styles.gaugeCard}>
+            <View style={styles.circleDial}>
+              <Text style={styles.dialCount}>{filteredSummary.chemistCallsCount}</Text>
+              <Text style={styles.dialLabel}>Chemist</Text>
+            </View>
+          </View>
+        </View>
+
+        <View style={styles.pobSectionCard}>
+          <View style={styles.pobMainBox}>
+            <Text style={styles.pobMainVal}>₹{filteredSummary.totalPobAmount.toLocaleString('en-IN')}</Text>
+            <Text style={styles.pobMainLabel}>Total POB (Filtered)</Text>
+          </View>
+          <View style={styles.pobSubCols}>
+            <View style={styles.pobSubBox}>
+              <Text style={styles.pobSubVal}>₹{filteredSummary.doctorPobAmount.toLocaleString('en-IN')}</Text>
+              <Text style={styles.pobSubLabel}>Doctor POB</Text>
+            </View>
+            <View style={styles.pobSubBox}>
+              <Text style={styles.pobSubVal}>₹{filteredSummary.chemistPobAmount.toLocaleString('en-IN')}</Text>
+              <Text style={styles.pobSubLabel}>Chemist POB</Text>
+            </View>
+          </View>
+        </View>
+
+        {/* 2. Filter Section */}
         <View style={styles.summarySelectorCard}>
-          {/* Month & Year Row */}
-          <TouchableOpacity
-            style={styles.summarySelectorRow}
-            onPress={() => setMonthYearModalVisible(true)}
-          >
+          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <TouchableOpacity
+              style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}
+              onPress={() => setFiltersExpanded(!filtersExpanded)}
+            >
+              <Ionicons name="filter-outline" size={16} color="#1E293B" />
+              <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E293B' }}>
+                Filters {activeFilterCount > 0 ? `(${activeFilterCount} Active)` : ''}
+              </Text>
+              <Ionicons name={filtersExpanded ? 'chevron-up' : 'chevron-down'} size={14} color="#64748B" />
+            </TouchableOpacity>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+              <TouchableOpacity onPress={handleRefreshSummary} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Ionicons name="refresh" size={14} color="#2563EB" />
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#2563EB' }}>Refresh</Text>
+              </TouchableOpacity>
+              {activeFilterCount > 0 && (
+                <TouchableOpacity onPress={handleClearAllFilters}>
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#DC2626' }}>Clear All</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+
+          {/* Month & Year + Employee Selectors */}
+          <TouchableOpacity style={styles.summarySelectorRow} onPress={() => setMonthYearModalVisible(true)}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Ionicons name="calendar-outline" size={16} color="#2563EB" />
               <Text style={styles.summarySelectorText}>{selectedMonth} {selectedYear}</Text>
@@ -2219,11 +2374,7 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
             <Ionicons name="chevron-down" size={16} color="#64748B" />
           </TouchableOpacity>
 
-          {/* Agent Row with ABM Authority Lock */}
-          <TouchableOpacity
-            style={styles.agentSelectorRow}
-            onPress={handleAgentClick}
-          >
+          <TouchableOpacity style={styles.agentSelectorRow} onPress={handleAgentClick}>
             <View style={{ flex: 1 }}>
               <Text style={styles.summaryUserName}>{selectedAgent.name}</Text>
               <Text style={styles.summaryUserTerritory}>{selectedAgent.territory}</Text>
@@ -2242,58 +2393,127 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
               )}
             </View>
           </TouchableOpacity>
+
+          {filtersExpanded && (
+            <View style={{ marginTop: 10, gap: 8 }}>
+              {/* Search Customer */}
+              <TextInput
+                style={{
+                  borderWidth: 1,
+                  borderColor: '#CBD5E1',
+                  borderRadius: 8,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  fontSize: 12,
+                  backgroundColor: '#F8FAFC',
+                  color: '#0F172A',
+                }}
+                placeholder="Search customer by name..."
+                placeholderTextColor="#94A3B8"
+                value={filterSearch}
+                onChangeText={setFilterSearch}
+              />
+
+              {/* Customer Type Chips */}
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                {(['ALL', 'DOCTOR', 'CHEMIST'] as const).map((ct) => (
+                  <TouchableOpacity
+                    key={ct}
+                    style={[styles.pillOption, filterCustomerType === ct && styles.pillOptionActive]}
+                    onPress={() => setFilterCustomerType(ct)}
+                  >
+                    <Text style={[styles.pillOptionText, filterCustomerType === ct && styles.pillOptionTextActive]}>
+                      {ct === 'ALL' ? 'All Types' : ct === 'DOCTOR' ? 'Doctor' : 'Chemist'}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              {/* From Date / To Date */}
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                <TextInput
+                  style={{
+                    flex: 1,
+                    borderWidth: 1,
+                    borderColor: '#CBD5E1',
+                    borderRadius: 8,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    fontSize: 11,
+                    backgroundColor: '#F8FAFC',
+                    color: '#0F172A',
+                  }}
+                  placeholder="From (YYYY-MM-DD)"
+                  placeholderTextColor="#94A3B8"
+                  value={filterFromDate}
+                  onChangeText={setFilterFromDate}
+                />
+                <TextInput
+                  style={{
+                    flex: 1,
+                    borderWidth: 1,
+                    borderColor: '#CBD5E1',
+                    borderRadius: 8,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    fontSize: 11,
+                    backgroundColor: '#F8FAFC',
+                    color: '#0F172A',
+                  }}
+                  placeholder="To (YYYY-MM-DD)"
+                  placeholderTextColor="#94A3B8"
+                  value={filterToDate}
+                  onChangeText={setFilterToDate}
+                />
+              </View>
+
+              {/* Status Chips */}
+              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  {['ALL', 'COMPLETED', 'IN_PROGRESS', 'PLANNED', 'SKIPPED', 'MISSED'].map((st) => (
+                    <TouchableOpacity
+                      key={st}
+                      style={[styles.pillOption, filterStatus === st && styles.pillOptionActive]}
+                      onPress={() => setFilterStatus(st)}
+                    >
+                      <Text style={[styles.pillOptionText, filterStatus === st && styles.pillOptionTextActive]}>
+                        {st === 'ALL' ? 'All Status' : st.replace(/_/g, ' ')}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </ScrollView>
+
+              {/* Objective Chips */}
+              <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  {['ALL', ...Array.from(new Set([
+                    'PRODUCT_PROMOTION',
+                    'NEW_LAUNCH',
+                    'ORDER_BOOKING',
+                    'PRESCRIPTION_FEEDBACK',
+                    'FOLLOW_UP',
+                    'PAYMENT_COLLECTION',
+                    'RELATIONSHIP_MANAGEMENT',
+                    ...filteredSummary.availableObjectives,
+                  ]))].map((obj) => (
+                    <TouchableOpacity
+                      key={obj}
+                      style={[styles.pillOption, filterObjective === obj && styles.pillOptionActive]}
+                      onPress={() => setFilterObjective(obj)}
+                    >
+                      <Text style={[styles.pillOptionText, filterObjective === obj && styles.pillOptionTextActive]}>
+                        {obj === 'ALL' ? 'All Objectives' : obj.replace(/_/g, ' ')}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </ScrollView>
+            </View>
+          )}
         </View>
 
-        {loadingSummary && (
-          <View style={{ paddingVertical: 10, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6 }}>
-            <ActivityIndicator size="small" color="#2563EB" />
-            <Text style={{ fontSize: 12, color: '#2563EB', fontWeight: '600' }}>Updating live metrics...</Text>
-          </View>
-        )}
-
-        {/* 3 Circular Dials / Gauges (Live Real-Time Counts) */}
-        <View style={styles.gaugesContainer}>
-          <View style={styles.gaugeCard}>
-            <View style={styles.circleDial}>
-              <Text style={styles.dialCount}>{doctorCallsCount}</Text>
-              <Text style={styles.dialLabel}>Doctor</Text>
-            </View>
-          </View>
-          <View style={styles.gaugeCard}>
-            <View style={styles.circleDial}>
-              <Text style={styles.dialCount}>{chemistCallsCount}</Text>
-              <Text style={styles.dialLabel}>Chem / Stk</Text>
-            </View>
-          </View>
-          <View style={styles.gaugeCard}>
-            <View style={styles.circleDial}>
-              <Text style={styles.dialCount}>{hospitalCallsCount}</Text>
-              <Text style={styles.dialLabel}>Hospital</Text>
-            </View>
-          </View>
-        </View>
-
-        {/* POB Section (Live Real-Time Orders) */}
-        <Text style={styles.sectionHeaderLabel}>POB</Text>
-        <View style={styles.pobSectionCard}>
-          <View style={styles.pobMainBox}>
-            <Text style={styles.pobMainVal}>₹{totalPobAmount.toLocaleString('en-IN')}</Text>
-            <Text style={styles.pobMainLabel}>Total POB</Text>
-          </View>
-          <View style={styles.pobSubCols}>
-            <View style={styles.pobSubBox}>
-              <Text style={styles.pobSubVal}>₹{doctorPobAmount.toLocaleString('en-IN')}</Text>
-              <Text style={styles.pobSubLabel}>Doctor</Text>
-            </View>
-            <View style={styles.pobSubBox}>
-              <Text style={styles.pobSubVal}>₹{chemistPobAmount.toLocaleString('en-IN')}</Text>
-              <Text style={styles.pobSubLabel}>Chem / Stk</Text>
-            </View>
-          </View>
-        </View>
-
-        {/* Tour Program Status (Live Verification) */}
-        <Text style={styles.sectionHeaderLabel}>Tour Program Status</Text>
+        {/* Tour Program Status */}
         <View style={[
           styles.tpStatusCard,
           tourPlanStatus === 'NOT_SUBMITTED' && { borderColor: '#CBD5E1', backgroundColor: '#F8FAFC' },
@@ -2307,7 +2527,7 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
               tourPlanStatus === 'REJECTED' ? 'close-circle' :
               'alert-circle-outline'
             }
-            size={20}
+            size={18}
             color={
               tourPlanStatus === 'APPROVED' ? '#16A34A' :
               tourPlanStatus === 'PENDING' ? '#D97706' :
@@ -2321,6 +2541,7 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
             tourPlanStatus === 'PENDING' && { color: '#D97706' },
             tourPlanStatus === 'REJECTED' && { color: '#DC2626' },
           ]}>
+            Tour Plan:{' '}
             {
               tourPlanStatus === 'APPROVED' ? 'Approved by RSM' :
               tourPlanStatus === 'PENDING' ? 'Pending RSM Approval' :
@@ -2329,6 +2550,113 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
             }
           </Text>
         </View>
+
+        {loadingSummary && (
+          <View style={{ paddingVertical: 10, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 6 }}>
+            <ActivityIndicator size="small" color="#2563EB" />
+            <Text style={{ fontSize: 12, color: '#2563EB', fontWeight: '600' }}>Loading monthly DCR records...</Text>
+          </View>
+        )}
+
+        {loadError && (
+          <View style={[styles.pobSectionCard, { borderColor: '#FECACA', backgroundColor: '#FEF2F2', marginBottom: 8 }]}>
+            <Text style={{ fontSize: 12, color: '#DC2626', fontWeight: '600' }}>{loadError}</Text>
+            <TouchableOpacity onPress={handleRefreshSummary} style={{ marginTop: 6 }}>
+              <Text style={{ fontSize: 12, color: '#2563EB', fontWeight: '700' }}>Tap to Retry</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {/* 3. Date-wise Visit Timeline & Individual Detail Cards */}
+        {filteredSummary.totalCalls === 0 ? (
+          <View style={[styles.pobSectionCard, { alignItems: 'center', paddingVertical: 20 }]}>
+            <Text style={{ fontSize: 13, fontWeight: '700', color: '#475569' }}>
+              No DCR records match the selected filters.
+            </Text>
+            <Text style={{ fontSize: 11, color: '#94A3B8', marginTop: 4 }}>
+              Try clearing filters or selecting another reporting month.
+            </Text>
+          </View>
+        ) : isExecutiveOrManager && selectedAgent.id === 'ALL' ? (
+          filteredSummary.groupedByEmployee.map((empGroup: MonthlyDcrEmployeeGroup) => (
+            <View key={empGroup.employeeId} style={{ marginBottom: 14 }}>
+              <View style={{ backgroundColor: '#EFF6FF', padding: 10, borderRadius: 10, marginBottom: 6, borderWidth: 1, borderColor: '#BFDBFE' }}>
+                <Text style={{ fontSize: 13, fontWeight: '800', color: '#1E3A8A' }}>
+                  👤 {empGroup.employeeName} ({empGroup.employeeId})
+                </Text>
+                <Text style={{ fontSize: 11, color: '#1D4ED8', marginTop: 2 }}>
+                  {empGroup.completedCalls} Completed / {empGroup.totalCalls} Total • POB ₹{empGroup.totalPobAmount.toLocaleString('en-IN')}
+                </Text>
+              </View>
+              {empGroup.dateGroups.map((group) => (
+                <View key={`${empGroup.employeeId}_${group.date}`} style={[styles.pobSectionCard, { marginBottom: 8 }]}>
+                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B', marginBottom: 6 }}>
+                    📅 {group.date} ({group.visits.length})
+                  </Text>
+                  {group.visits.map((item: MonthlyDcrVisitItem) => (
+                    <View key={item.id} style={{ borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingTop: 8, marginTop: 6 }}>
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A', flex: 1 }}>
+                          {item.customerName} • {item.customerType}
+                        </Text>
+                        <Text style={{ fontSize: 11, fontWeight: '700', color: item.status === 'COMPLETED' ? '#16A34A' : '#D97706' }}>
+                          {item.status}
+                        </Text>
+                      </View>
+                      <Text style={{ fontSize: 11, color: '#1D4ED8', fontWeight: '600', marginTop: 2 }}>
+                        Rep: {item.employeeName}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
+                        Time: {item.visitTime} • Duration: {item.durationMinutes !== null ? `${item.durationMinutes} min` : '—'}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: '#0F172A', marginTop: 2 }}>
+                        Objective: {item.visitObjective} • POB: ₹{item.pobAmount.toLocaleString('en-IN')}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
+                        Products: {item.productsDiscussed.length > 0 ? item.productsDiscussed.join(', ') : '—'}
+                      </Text>
+                      <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic', marginTop: 2 }}>
+                        Notes: {item.notes}
+                      </Text>
+                    </View>
+                  ))}
+                </View>
+              ))}
+            </View>
+          ))
+        ) : (
+          filteredSummary.groupedByDate.map((group: MonthlyDcrDateGroup) => (
+            <View key={group.date} style={[styles.pobSectionCard, { marginBottom: 10 }]}>
+              <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B', marginBottom: 6 }}>
+                📅 {group.date} ({group.visits.length} {group.visits.length === 1 ? 'call' : 'calls'})
+              </Text>
+              {group.visits.map((item: MonthlyDcrVisitItem) => (
+                <View key={item.id} style={{ borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingTop: 8, marginTop: 6 }}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A', flex: 1 }}>
+                      {item.customerName} • {item.customerType}
+                    </Text>
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: item.status === 'COMPLETED' ? '#16A34A' : '#D97706' }}>
+                      {item.status}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
+                    Time: {item.visitTime} • Duration: {item.durationMinutes !== null ? `${item.durationMinutes} min` : '—'}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#0F172A', marginTop: 2 }}>
+                    Objective: {item.visitObjective} • POB: ₹{item.pobAmount.toLocaleString('en-IN')}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
+                    Products: {item.productsDiscussed.length > 0 ? item.productsDiscussed.join(', ') : '—'}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic', marginTop: 2 }}>
+                    Notes: {item.notes}
+                  </Text>
+                </View>
+              ))}
+            </View>
+          ))
+        )}
       </ScrollView>
 
       {/* Month & Year Selection Modal */}
@@ -2385,6 +2713,32 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
             <Text style={styles.modalSubtitle}>Barak Valley Division Team Members</Text>
 
             <View style={{ marginVertical: 12, gap: 8 }}>
+              <TouchableOpacity
+                style={[
+                  styles.agentListItem,
+                  selectedAgent.id === 'ALL' && styles.agentListItemActive,
+                ]}
+                onPress={() => {
+                  setSelectedAgent({
+                    id: 'ALL',
+                    name: 'All Employees (Team DCR)',
+                    role: 'ALL',
+                    territory: 'All Assigned Divisions',
+                    employeeCode: 'ALL',
+                  });
+                  setAgentModalVisible(false);
+                }}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.agentListName, selectedAgent.id === 'ALL' && styles.agentListNameActive]}>
+                    All Employees (Team DCR)
+                  </Text>
+                  <Text style={styles.agentListTerritory}>Grouped by Representative & Date</Text>
+                </View>
+                {selectedAgent.id === 'ALL' && (
+                  <Ionicons name="checkmark-circle" size={20} color="#2563EB" />
+                )}
+              </TouchableOpacity>
               {teamAgents.map(ag => (
                 <TouchableOpacity
                   key={ag.id}
@@ -2562,10 +2916,11 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
     }
 
     if (id === 'ACTIVITY_REPORT' || id === 'MISSED_CALL_REPORT' || id === 'HOSPITAL_CALL') {
-      // 2. Live Calls from Supabase visits table
+      // 2. Live Calls from Supabase visits table (paginated)
       let cloudVisits: any[] = [];
       try {
-        cloudVisits = await SupabaseDbService.fetchVisits(targetCode, 50);
+        const queryEmp = targetCode === 'ALL' ? 'ALL' : (resolveCanonicalEmployeeId(targetCode) || targetCode);
+        cloudVisits = await SupabaseDbService.fetchVisits(queryEmp, 500, { paginateAll: true });
       } catch (e) {
         console.warn('fetchVisits err:', e);
       }
@@ -2584,6 +2939,7 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
             employee_id: v.employeeId,
             visit_date: v.date,
             timestamp: v.checkInTimestamp,
+            end_time: v.checkOutTimestamp,
             pob_amount: v.pobAmount,
             status: v.status,
             notes: v.doctorFeedback || v.discussionNotes,
@@ -2595,17 +2951,19 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
       const rows: string[][] = visitsList.map(v => {
         const cust = v.doctor_name || v.chemist_name || 'Customer';
         const type = v.customer_type || (v.chemist_name ? 'CHEMIST' : 'DOCTOR');
+        const tsSource = v.end_time || v.timestamp;
         let timeStr = '';
-        if (v.timestamp) {
+        if (tsSource) {
           try {
-            timeStr = new Date(v.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            timeStr = getBusinessTimeStr(new Date(tsSource));
           } catch {}
         }
+        const dateDisplay = v.visit_date || (tsSource ? getBusinessDateStr(new Date(tsSource)) : '—');
         return [
           cust,
           type,
           v.employee_name || 'Representative',
-          v.visit_date || 'Today',
+          dateDisplay,
           timeStr || 'N/A',
           `₹${v.pob_amount || 0}`,
           v.status || 'COMPLETED ✅',

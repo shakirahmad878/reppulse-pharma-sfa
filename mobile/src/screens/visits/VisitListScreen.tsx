@@ -101,9 +101,9 @@ export const VisitListScreen: React.FC<VisitListScreenProps> = ({
   const loadData = async () => {
     try {
       setLoading(true);
-      const [docList, localVisits] = await Promise.all([
+      const [docList, mergedVisits] = await Promise.all([
         DoctorService.getDoctors(),
-        VisitService.getVisits(),
+        VisitService.getMergedVisitsForView(isManager),
       ]);
 
       // Fetch chemists from cloud or cache
@@ -121,14 +121,7 @@ export const VisitListScreen: React.FC<VisitListScreenProps> = ({
 
       setDoctors(docList || []);
       setChemists(chemistList || []);
-      setVisits(localVisits || []);
-
-      // Background cloud sync for visits
-      VisitService.syncFromCloud(currentUser?.id).then(synced => {
-        if (synced && synced.length > 0) {
-          setVisits(synced);
-        }
-      });
+      setVisits(mergedVisits || []);
     } catch (err) {
       console.warn('[VisitListScreen] loadData error:', err);
     } finally {

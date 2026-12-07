@@ -42,6 +42,8 @@ export interface RoutePlan {
   name: string;
   district: 'Cachar' | 'Karimganj' | 'Hailakandi' | 'Aizawl' | 'Agartala' | 'Dharmanagar' | 'Tripura' | string;
   areas?: string[];
+  parentHq?: string;
+  routeType?: string;
   totalDoctors: number;
   totalHospitals: number;
   totalChemists: number;

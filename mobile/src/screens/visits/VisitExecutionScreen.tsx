@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -53,6 +53,8 @@ export const VisitExecutionScreen: React.FC<VisitExecutionScreenProps> = ({
   onVisitComplete,
 }) => {
   const isDoctor = customerType === 'DOCTOR' && !!doctor;
+  const submitInFlightRef = useRef(false);
+  const intentIdempotencyKeyRef = useRef<string | null>(null);
 
   const customerName = isDoctor ? doctor!.name : (chemist?.name || chemist?.shopName || 'Chemist Shop');
   const customerSubtitle = isDoctor
@@ -165,6 +167,10 @@ export const VisitExecutionScreen: React.FC<VisitExecutionScreenProps> = ({
   };
 
   const handleSubmitVisit = async () => {
+    if (submitInFlightRef.current || submitting) {
+      return;
+    }
+
     const activeChamberName = activeChamber.name;
     const activeChamberLat = activeChamber.latitude;
     const activeChamberLng = activeChamber.longitude;
@@ -190,108 +196,121 @@ export const VisitExecutionScreen: React.FC<VisitExecutionScreenProps> = ({
       return;
     }
 
+    submitInFlightRef.current = true;
     setSubmitting(true);
 
-    const detailedProducts = productsList.filter(p => selectedProductIds.includes(p.id));
-    const reactions = detailedProducts.map(p => ({
-      productId: p.id,
-      productName: p.brandName,
-      reaction: productReactions[p.id] || 'HIGH_INTEREST',
-    }));
+    try {
+      const detailedProducts = productsList.filter(p => selectedProductIds.includes(p.id));
+      const reactions = detailedProducts.map(p => ({
+        productId: p.id,
+        productName: p.brandName,
+        reaction: productReactions[p.id] || 'HIGH_INTEREST',
+      }));
 
-    const samples = Object.keys(sampleQuantities)
-      .filter(id => (sampleQuantities[id] || 0) > 0)
-      .map(id => {
-        const prod = productsList.find(p => p.id === id);
-        return {
-          productId: id,
-          productName: prod ? prod.brandName : id,
-          quantity: sampleQuantities[id],
-          batchNumber: 'B-' + id.substring(0, 4) + '-26',
-        };
+      const samples = Object.keys(sampleQuantities)
+        .filter(id => (sampleQuantities[id] || 0) > 0)
+        .map(id => {
+          const prod = productsList.find(p => p.id === id);
+          return {
+            productId: id,
+            productName: prod ? prod.brandName : id,
+            quantity: sampleQuantities[id],
+            batchNumber: 'B-' + id.substring(0, 4) + '-26',
+          };
+        });
+
+      const user = AuthService.getCurrentUser();
+      if (!user?.id) {
+        Alert.alert('Session Error', 'Active employee session not found. Please log in again.');
+        return;
+      }
+
+      const canonicalEmp = resolveCanonicalEmployeeId(user) || user.id;
+      const targetCustomerId = isDoctor ? doctor!.id : (chemist?.id || `chem_${chemist?.name}`);
+      if (!intentIdempotencyKeyRef.current) {
+        const cleanTarget = String(targetCustomerId || 'cust').replace(/[^a-zA-Z0-9_-]/g, '');
+        intentIdempotencyKeyRef.current = `vis_${canonicalEmp}_${cleanTarget}_${Date.now()}`;
+      }
+
+      // Capture fresh device GPS for employee check-in (never fall back to clinic or last-known coords)
+      const employeeLocation = await LocationService.getCurrentLocation({
+        forceFresh: true,
+        highAccuracy: true,
+        timeoutMs: 10000,
       });
 
-    const user = AuthService.getCurrentUser();
-    if (!user?.id) {
-      setSubmitting(false);
-      Alert.alert('Session Error', 'Active employee session not found. Please log in again.');
-      return;
-    }
+      if (!employeeLocation) {
+        Alert.alert(
+          'Fresh GPS Fix Required 🛰️',
+          'Unable to capture your current GPS location for visit check-in. Please ensure GPS is enabled and tap Complete Call to retry.'
+        );
+        return;
+      }
 
-    // Capture fresh device GPS for employee check-in (never fall back to clinic or last-known coords)
-    const employeeLocation = await LocationService.getCurrentLocation({
-      forceFresh: true,
-      highAccuracy: true,
-      timeoutMs: 10000,
-    });
+      if (employeeLocation.isMockLocation) {
+        LocationService.validateAuthenticGps(employeeLocation, 'Visit Check-In');
+        return;
+      }
 
-    if (!employeeLocation) {
-      setSubmitting(false);
+      const checkInLatitude = employeeLocation.latitude;
+      const checkInLongitude = employeeLocation.longitude;
+      const checkInAccuracyMeters = employeeLocation.accuracyMeters;
+
+      const createdVisit = await VisitService.recordVisit({
+        id: intentIdempotencyKeyRef.current,
+        customerType,
+        doctorId: isDoctor ? doctor!.id : undefined,
+        doctorName: isDoctor ? doctor!.name : undefined,
+        clinicName: activeChamberName,
+        chemistId: !isDoctor ? targetCustomerId : undefined,
+        chemistName: !isDoctor ? customerName : undefined,
+        employeeId: canonicalEmp,
+        employeeName: user.name,
+        accompaniedBy,
+        accompaniedName: getAccompaniedName(accompaniedBy),
+        routeId: isDoctor ? doctor!.routeId : chemist?.routeId,
+        routeName: activeChamber.area,
+        date: getBusinessDateStr(),
+        checkInTimestamp: new Date(Date.now() - durationMinutes * 60000).toISOString(),
+        clinicLatitude: activeChamberLat,
+        clinicLongitude: activeChamberLng,
+        checkInLatitude,
+        checkInLongitude,
+        checkInAccuracyMeters,
+        checkInDistanceMeters: distanceMeters,
+        isGeofenceVerified,
+        checkOutTimestamp: new Date().toISOString(),
+        checkOutLatitude: checkInLatitude,
+        checkOutLongitude: checkInLongitude,
+        visitDurationMinutes: durationMinutes,
+        visitPurpose: 'ROUTINE_CALL',
+        visitObjective,
+        discussionNotes: discussionNotes.trim(),
+        productsDiscussed: detailedProducts.map(p => p.brandName),
+        productReactions: reactions,
+        samplesDistributed: samples,
+        promotionalInputsGiven: selectedInputs,
+        doctorPrescribingHabit: isDoctor ? prescribingHabit : undefined,
+        doctorFeedback: customerFeedback.trim(),
+        nextFollowUpDate: nextVisitDate || undefined,
+        pobAmount: pobAmount ? parseFloat(pobAmount) : undefined,
+        status: 'COMPLETED',
+      });
+
+      // Clear intent key only after visit is persisted (synced or safely queued)
+      intentIdempotencyKeyRef.current = null;
+
       Alert.alert(
-        'Fresh GPS Fix Required 🛰️',
-        'Unable to capture your current GPS location for visit check-in. Please ensure GPS is enabled and tap Complete Call to retry.'
+        createdVisit.syncStatus === 'SYNCED' ? 'Call Logged Successfully ✅' : 'Call Saved Offline ⏳',
+        createdVisit.syncStatus === 'SYNCED'
+          ? `Daily Call Report (DCR) for ${customerName} has been synced to the server.`
+          : `Daily Call Report (DCR) for ${customerName} has been queued for sync when network returns.`,
+        [{ text: 'OK', onPress: onVisitComplete }]
       );
-      return;
-    }
-
-    if (employeeLocation.isMockLocation) {
+    } finally {
+      submitInFlightRef.current = false;
       setSubmitting(false);
-      LocationService.validateAuthenticGps(employeeLocation, 'Visit Check-In');
-      return;
     }
-
-    const checkInLatitude = employeeLocation.latitude;
-    const checkInLongitude = employeeLocation.longitude;
-    const checkInAccuracyMeters = employeeLocation.accuracyMeters;
-
-    const createdVisit = await VisitService.recordVisit({
-      customerType,
-      doctorId: isDoctor ? doctor!.id : undefined,
-      doctorName: isDoctor ? doctor!.name : undefined,
-      clinicName: activeChamberName,
-      chemistId: !isDoctor ? (chemist?.id || `chem_${chemist?.name}`) : undefined,
-      chemistName: !isDoctor ? customerName : undefined,
-      employeeId: resolveCanonicalEmployeeId(user) || user.id,
-      employeeName: user.name,
-      accompaniedBy,
-      accompaniedName: getAccompaniedName(accompaniedBy),
-      routeId: isDoctor ? doctor!.routeId : chemist?.routeId,
-      routeName: activeChamber.area,
-      date: getBusinessDateStr(),
-      checkInTimestamp: new Date(Date.now() - durationMinutes * 60000).toISOString(),
-      clinicLatitude: activeChamberLat,
-      clinicLongitude: activeChamberLng,
-      checkInLatitude,
-      checkInLongitude,
-      checkInAccuracyMeters,
-      checkInDistanceMeters: distanceMeters,
-      isGeofenceVerified,
-      checkOutTimestamp: new Date().toISOString(),
-      checkOutLatitude: checkInLatitude,
-      checkOutLongitude: checkInLongitude,
-      visitDurationMinutes: durationMinutes,
-      visitPurpose: 'ROUTINE_CALL',
-      visitObjective,
-      discussionNotes: discussionNotes.trim(),
-      productsDiscussed: detailedProducts.map(p => p.brandName),
-      productReactions: reactions,
-      samplesDistributed: samples,
-      promotionalInputsGiven: selectedInputs,
-      doctorPrescribingHabit: isDoctor ? prescribingHabit : undefined,
-      doctorFeedback: customerFeedback.trim(),
-      nextFollowUpDate: nextVisitDate || undefined,
-      pobAmount: pobAmount ? parseFloat(pobAmount) : undefined,
-      status: 'COMPLETED',
-    });
-
-    setSubmitting(false);
-    Alert.alert(
-      createdVisit.syncStatus === 'SYNCED' ? 'Call Logged Successfully ✅' : 'Call Saved Offline ⏳',
-      createdVisit.syncStatus === 'SYNCED'
-        ? `Daily Call Report (DCR) for ${customerName} has been synced to the server.`
-        : `Daily Call Report (DCR) for ${customerName} has been queued for sync when network returns.`,
-      [{ text: 'OK', onPress: onVisitComplete }]
-    );
   };
 
   return (

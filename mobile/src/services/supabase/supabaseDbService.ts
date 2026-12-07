@@ -167,7 +167,7 @@ export class SupabaseDbService {
         todayVisitStatus: 'PENDING',
         todayCompletionState: 'NOT_COMPLETED',
         lastVisitDate: d.last_visit_date || null,
-        routeId: d.route_id || 'route-cachar-01',
+        routeId: d.route_id || '',
         latitude: d.latitude || 24.8215,
         longitude: d.longitude || 92.7970,
         geofenceRadiusMeters: d.geofence_radius_meters || 100,

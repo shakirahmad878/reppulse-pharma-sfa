@@ -22,6 +22,7 @@ import { PdfReportService } from '../../services/pdfReportService';
 import { AuthService } from '../../services/authService';
 import { DivisionService, DivisionType, DIVISIONS } from '../../services/divisionService';
 import { Doctor, RoutePlan, UserProfile } from '../../types';
+import { resolveDoctorRouteId } from '../../utils/routeResolutionUtils';
 
 interface DoctorListScreenProps {
   onBack: () => void;
@@ -64,6 +65,8 @@ export const DoctorListScreen: React.FC<DoctorListScreenProps> = ({
   const [statusFilter, setStatusFilter] = useState('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [activeRoute, setActiveRoute] = useState<RoutePlan | null>(null);
+  const [routesList, setRoutesList] = useState<RoutePlan[]>([]);
+  const [newDocRouteId, setNewDocRouteId] = useState<string>('');
   const [diagStatus, setDiagStatus] = useState<string>('');
 
   // Division Filter State
@@ -108,8 +111,12 @@ export const DoctorListScreen: React.FC<DoctorListScreenProps> = ({
     const docs = await DoctorService.getDoctors();
     setDoctors(docs);
     setDiagStatus(SupabaseDbService.lastDoctorsFetchStatus);
-    const route = await RouteService.getActiveRoute();
+    const [route, allRoutes] = await Promise.all([
+      RouteService.getActiveRoute(),
+      RouteService.getRoutes(),
+    ]);
     setActiveRoute(route);
+    setRoutesList(allRoutes || []);
   };
 
   const handleAutoDetectArea = async () => {
@@ -288,26 +295,57 @@ export const DoctorListScreen: React.FC<DoctorListScreenProps> = ({
 
     const activeUserId = user.id || user.employeeCode;
     const activeUserName = user.name || 'Representative';
+    const targetClinicAddress = newDocArea.trim().endsWith(targetDist)
+      ? `${newDocClinic.trim()}, ${newDocArea.trim()}`
+      : `${newDocClinic.trim()}, ${newDocArea.trim()}, ${targetDist}`;
 
-    await DoctorService.addDoctor({
-      name: formattedName,
-      qualification: newDocQualification.trim(),
-      specialty: newDocSpecialty.trim() || 'General Physician',
-      clinicName: newDocClinic.trim(),
-      phone: formattedPhone,
-      tier: newDocTier,
-      district: targetDist,
-      area: newDocArea.trim(),
-      clinicAddress: newDocArea.trim().endsWith(targetDist) ? `${newDocClinic.trim()}, ${newDocArea.trim()}` : `${newDocClinic.trim()}, ${newDocArea.trim()}, ${targetDist}`,
-      latitude: capturedCoords.lat,
-      longitude: capturedCoords.lng,
-      monthlyVisitTarget: newDocTier === 'A_PLUS' ? 12 : newDocTier === 'A' ? 8 : 4,
-      todayVisitStatus: 'PENDING',
-      assignedToEmployeeId: activeUserId,
-      assignedToEmployeeName: activeUserName,
-      createdBy: activeUserId,
-      isAssignedToMe: true,
-    });
+    const resolution = resolveDoctorRouteId(
+      {
+        explicitRouteId: newDocRouteId || undefined,
+        district: targetDist,
+        area: newDocArea.trim(),
+        clinicAddress: targetClinicAddress,
+        clinicName: newDocClinic.trim(),
+        headquarter: user.headquarter,
+      },
+      routesList
+    );
+
+    if (resolution.status !== 'RESOLVED' || !resolution.routeId) {
+      Alert.alert(
+        'Route Selection Required',
+        resolution.error || 'Please select an active route for this doctor before saving.'
+      );
+      return;
+    }
+
+    try {
+      await DoctorService.addDoctor({
+        name: formattedName,
+        qualification: newDocQualification.trim(),
+        specialty: newDocSpecialty.trim() || 'General Physician',
+        clinicName: newDocClinic.trim(),
+        phone: formattedPhone,
+        tier: newDocTier,
+        district: targetDist,
+        area: newDocArea.trim(),
+        clinicAddress: targetClinicAddress,
+        routeId: resolution.routeId,
+        latitude: capturedCoords.lat,
+        longitude: capturedCoords.lng,
+        monthlyVisitTarget: newDocTier === 'A_PLUS' ? 12 : newDocTier === 'A' ? 8 : 4,
+        todayVisitStatus: 'PENDING',
+        assignedToEmployeeId: activeUserId,
+        assignedToEmployeeName: activeUserName,
+        createdBy: activeUserId,
+        isAssignedToMe: true,
+      });
+    } catch (err: any) {
+      Alert.alert('Unable to Save Doctor', err?.message || 'Could not validate doctor route.');
+      return;
+    }
+
+    setNewDocRouteId('');
 
     setAddModalVisible(false);
     setSubTab('TODAY');
@@ -833,13 +871,34 @@ export const DoctorListScreen: React.FC<DoctorListScreenProps> = ({
                   <TouchableOpacity
                     key={div.id}
                     style={[styles.chipItem, newDocDistrict === div.id && styles.chipItemActive]}
-                    onPress={() => setNewDocDistrict(div.id as any)}
+                    onPress={() => {
+                      setNewDocDistrict(div.id as any);
+                      setNewDocRouteId('');
+                    }}
                   >
                     <Text style={[styles.chipText, newDocDistrict === div.id && styles.chipTextActive]}>
                       {div.label}
                     </Text>
                   </TouchableOpacity>
                 ))}
+              </View>
+
+              {/* Canonical Route Selector */}
+              <Text style={styles.inputLabel}>Assigned Route *</Text>
+              <View style={styles.chipRow}>
+                {routesList
+                  .filter((r) => (r.district || '').toLowerCase() === (newDocDistrict || '').toLowerCase())
+                  .map((rt) => (
+                    <TouchableOpacity
+                      key={rt.id}
+                      style={[styles.chipItem, newDocRouteId === rt.id && styles.chipItemActive]}
+                      onPress={() => setNewDocRouteId(rt.id)}
+                    >
+                      <Text style={[styles.chipText, newDocRouteId === rt.id && styles.chipTextActive]}>
+                        {rt.name}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
               </View>
 
               {/* Tier Selection */}

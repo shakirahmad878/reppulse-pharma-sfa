@@ -21,6 +21,8 @@ export class RouteService {
             name: r.name,
             district: r.district,
             areas: r.areas || [],
+            parentHq: r.parent_hq || undefined,
+            routeType: r.route_type || undefined,
             totalDoctors: 10,
             totalHospitals: 3,
             totalChemists: 10,
@@ -53,8 +55,12 @@ export class RouteService {
   }
 
   public static async getActiveRouteId(): Promise<string> {
-    const activeId = await StorageService.getItem<string>(ACTIVE_ROUTE_KEY, 'route-cachar-01');
-    return activeId || 'route-cachar-01';
+    const activeId = await StorageService.getItem<string>(ACTIVE_ROUTE_KEY, '');
+    if (activeId && !activeId.startsWith('route-')) {
+      return activeId;
+    }
+    const cachedRoutes = await StorageService.getItem<RoutePlan[]>(ROUTE_STORAGE_KEY, []);
+    return cachedRoutes[0]?.id || '';
   }
 
   public static async getActiveRoute(): Promise<RoutePlan> {

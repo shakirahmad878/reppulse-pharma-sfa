@@ -11,6 +11,8 @@ import {
 } from '../utils/visitStatusUtils';
 
 export class VisitService {
+  private static inFlightVisitKeys = new Set<string>();
+
   public static getVisitsStorageKey(user?: UserProfile | null): string {
     const active = user === undefined ? AuthService.getCurrentUser() : user;
     const canonical = resolveCanonicalEmployeeId(active);
@@ -59,44 +61,79 @@ export class VisitService {
    * Creates a new visit record, stores it locally, updates customer status,
    * and enqueues for background sync.
    */
-  public static async createVisit(visit: Omit<VisitRecord, 'id' | 'syncStatus'>): Promise<VisitRecord> {
+  public static async createVisit(
+    visit: Omit<VisitRecord, 'id' | 'syncStatus'> & { id?: string; idempotencyKey?: string }
+  ): Promise<VisitRecord> {
     const currentUser = AuthService.getCurrentUser();
     const canonicalEmpId = resolveCanonicalEmployeeId(visit.employeeId || currentUser);
-    const newId = 'vis_' + Date.now().toString() + '_' + Math.random().toString(36).substring(7);
-    const newVisit: VisitRecord = {
-      ...visit,
-      employeeId: canonicalEmpId || visit.employeeId,
-      id: newId,
-      syncStatus: 'PENDING',
-    };
+    const stableId =
+      (visit.id && visit.id.trim()) ||
+      (visit.idempotencyKey && visit.idempotencyKey.trim()) ||
+      'vis_' + Date.now().toString() + '_' + Math.random().toString(36).substring(7);
 
     const storageKey = this.getVisitsStorageKey(currentUser);
     const visits = await this.getVisits();
-    visits.unshift(newVisit);
-    await StorageService.setItem(storageKey, visits);
-
-    // Direct real-time persistence to Supabase cloud if online
-    if (SupabaseDbService.isConnected()) {
-      try {
-        await SupabaseDbService.recordVisit(newVisit);
-        newVisit.syncStatus = 'SYNCED';
-        newVisit.serverId = newId;
-        visits[0].syncStatus = 'SYNCED';
-        visits[0].serverId = newId;
-        await StorageService.setItem(storageKey, visits);
-        return newVisit;
-      } catch (err) {
-        console.warn('[VisitService] Direct Supabase push deferred to offline queue:', err);
-        newVisit.syncStatus = 'PENDING';
-        visits[0].syncStatus = 'PENDING';
-        await StorageService.setItem(storageKey, visits);
-      }
+    const existingIdx = visits.findIndex((v) => v.id === stableId);
+    if (existingIdx >= 0 && visits[existingIdx].syncStatus === 'SYNCED') {
+      return visits[existingIdx];
     }
 
-    // Enqueue ONLY when not yet synced so offline/failed visits remain pending until sync succeeds
-    await SyncService.enqueue('VISIT', newVisit);
+    if (this.inFlightVisitKeys.has(stableId)) {
+      return existingIdx >= 0
+        ? visits[existingIdx]
+        : {
+            ...visit,
+            employeeId: canonicalEmpId || visit.employeeId,
+            id: stableId,
+            syncStatus: 'PENDING',
+          };
+    }
 
-    return newVisit;
+    this.inFlightVisitKeys.add(stableId);
+    try {
+      const { idempotencyKey: _omitKey, ...cleanVisit } = visit;
+      const newVisit: VisitRecord = {
+        ...cleanVisit,
+        employeeId: canonicalEmpId || visit.employeeId,
+        id: stableId,
+        syncStatus: 'PENDING',
+      };
+
+      const targetIdx = visits.findIndex((v) => v.id === stableId);
+      if (targetIdx >= 0) {
+        visits[targetIdx] = newVisit;
+      } else {
+        visits.unshift(newVisit);
+      }
+      await StorageService.setItem(storageKey, visits);
+
+      // Direct real-time persistence to Supabase cloud if online
+      if (SupabaseDbService.isConnected()) {
+        try {
+          await SupabaseDbService.recordVisit(newVisit);
+          newVisit.syncStatus = 'SYNCED';
+          newVisit.serverId = stableId;
+          const refreshed = await this.getVisits();
+          const idx = refreshed.findIndex((v) => v.id === stableId);
+          if (idx >= 0) {
+            refreshed[idx].syncStatus = 'SYNCED';
+            refreshed[idx].serverId = stableId;
+            await StorageService.setItem(storageKey, refreshed);
+          }
+          return newVisit;
+        } catch (err) {
+          console.warn('[VisitService] Direct Supabase push deferred to offline queue:', err);
+          newVisit.syncStatus = 'PENDING';
+        }
+      }
+
+      // Enqueue ONLY when not yet synced so offline/failed visits remain pending until sync succeeds
+      await SyncService.enqueue('VISIT', newVisit);
+
+      return newVisit;
+    } finally {
+      this.inFlightVisitKeys.delete(stableId);
+    }
   }
 
   public static async markVisitSynced(localId: string, serverId?: string): Promise<void> {
@@ -110,7 +147,9 @@ export class VisitService {
     }
   }
 
-  public static async recordVisit(visit: Omit<VisitRecord, 'id' | 'syncStatus'>): Promise<VisitRecord> {
+  public static async recordVisit(
+    visit: Omit<VisitRecord, 'id' | 'syncStatus'> & { id?: string; idempotencyKey?: string }
+  ): Promise<VisitRecord> {
     return this.createVisit(visit);
   }
 

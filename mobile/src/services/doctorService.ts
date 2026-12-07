@@ -5,7 +5,9 @@ import { SupabaseDbService, DoctorDeletionRequest } from './supabase/supabaseDbS
 import { AuthService } from './authService';
 import { DivisionService } from './divisionService';
 import { VisitService } from './visitService';
+import { RouteService } from './routeService';
 import { getBusinessDateStr } from '../utils/dateUtils';
+import { resolveDoctorRouteId, isValidCanonicalRouteId } from '../utils/routeResolutionUtils';
 import {
   DailyPlanStatusMap,
   hydrateDoctorsWithVisits,
@@ -97,6 +99,23 @@ export class DoctorService {
       currentUser?.id ||
       (currentUser?.employeeCode ? `usr-${currentUser.employeeCode.toLowerCase()}` : undefined);
 
+    const routes = await RouteService.getRoutes();
+    const routeResolution = resolveDoctorRouteId(
+      {
+        explicitRouteId: newDoc.routeId,
+        district: newDoc.district,
+        area: newDoc.area,
+        clinicAddress: newDoc.clinicAddress,
+        clinicName: newDoc.clinicName,
+        headquarter: currentUser?.headquarter,
+      },
+      routes
+    );
+
+    if (routeResolution.status !== 'RESOLVED' || !routeResolution.routeId) {
+      throw new Error(routeResolution.error || 'Explicit route selection is required.');
+    }
+
     const doc: Doctor = {
       id: 'doc-barak-' + Date.now(),
       name: newDoc.name || 'New Doctor',
@@ -107,7 +126,7 @@ export class DoctorService {
       clinicAddress: newDoc.clinicAddress || 'Silchar, Assam',
       district: newDoc.district || 'Cachar',
       area: newDoc.area || 'Hospital Road',
-      routeId: newDoc.routeId || 'route-cachar-01',
+      routeId: routeResolution.routeId,
       latitude: newDoc.latitude || 24.8215,
       longitude: newDoc.longitude || 92.7970,
       geofenceRadiusMeters: 100,
@@ -141,6 +160,13 @@ export class DoctorService {
     const doctors = await this.getDoctors();
     const current = doctors.find(d => d.id === id);
     if (!current) return null;
+
+    if (updatedFields.routeId !== undefined) {
+      const routes = await RouteService.getRoutes();
+      if (!isValidCanonicalRouteId(updatedFields.routeId, routes)) {
+        throw new Error(`Invalid route ID "${updatedFields.routeId}". Please select an active route.`);
+      }
+    }
 
     const updated: Doctor = {
       ...current,

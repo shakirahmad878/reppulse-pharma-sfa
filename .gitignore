@@ -26,3 +26,6 @@ dist-website
 
 *.apk
 *.aab
+
+# Supabase local CLI temp files
+supabase/.temp/

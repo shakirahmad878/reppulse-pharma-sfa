@@ -13,6 +13,7 @@ import {
   ActivityIndicator,
   Platform,
   RefreshControl,
+  FlatList,
 } from 'react-native';
 
 const RNKeyboardAvoidingView: React.ComponentType<any> =
@@ -52,6 +53,26 @@ import {
   MonthlyDcrEmployeeGroup,
   MonthlyDcrVisitItem,
 } from '../../utils/monthlyDcrUtils';
+import {
+  buildAttendanceDashboard,
+  EmployeeAttendanceDashboardItem,
+  AttendanceDashboardFilters,
+} from '../../utils/attendanceDashboardUtils';
+import {
+  formatReadableDate,
+  getCalendarDaysGrid,
+  validateLeaveApplication,
+} from '../../utils/leaveValidationUtils';
+import {
+  buildTerritoryCoverageReport,
+  buildFirmCoverageReport,
+  buildSalesReport,
+  buildTeamSummaryReport,
+  buildProductTargetReport,
+  buildHospitalCallReport,
+  buildMissedCallReport,
+  buildDailyActivityReport,
+} from '../../utils/reportsDataUtils';
 import { StorageService, STORAGE_KEYS } from '../../services/storageService';
 import { SyncService } from '../../services/sync/syncService';
 import { TourPlanComplianceService, TourPlanComplianceResult } from '../../services/tourPlanComplianceService';
@@ -1693,91 +1714,304 @@ export const ExpensesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => 
    3. LEAVE BALANCE & ENTITLEMENTS (Images 28 & 37)
    ========================================================================================= */
 export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
+  const currentUser = AuthService.getCurrentUser();
   const [applyModalVisible, setApplyModalVisible] = useState(false);
   const [recentModalVisible, setRecentModalVisible] = useState(false);
+  const [leaveBalances, setLeaveBalances] = useState<any[]>([]);
+  const [loadingBalances, setLoadingBalances] = useState(true);
   const [leaveType, setLeaveType] = useState('Casual Leave(CL)');
   const [leaveReason, setLeaveReason] = useState('');
-  const [startDate, setStartDate] = useState('28 Sep 2026');
-  const [endDate, setEndDate] = useState('29 Sep 2026');
+  const [startDate, setStartDate] = useState<string>(getBusinessDateStr());
+  const [endDate, setEndDate] = useState<string>(getBusinessDateStr());
+  const [submittingLeave, setSubmittingLeave] = useState(false);
+  const [validationErrors, setValidationErrors] = useState<{
+    startDateError?: string;
+    endDateError?: string;
+    reasonError?: string;
+  }>({});
+
+  // Calendar Date Picker State
+  const [pickerTarget, setPickerTarget] = useState<'START' | 'END' | null>(null);
+  const todayParts = getBusinessDateStr().split('-').map(Number);
+  const [pickerYear, setPickerYear] = useState<number>(todayParts[0] || 2026);
+  const [pickerMonth0, setPickerMonth0] = useState<number>((todayParts[1] || 12) - 1);
+
+  const CALENDAR_MONTHS = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
+
+  useEffect(() => {
+    let mounted = true;
+    const loadBalances = async () => {
+      setLoadingBalances(true);
+      try {
+        const empCode = currentUser?.employeeCode || currentUser?.id || '';
+        const live = empCode ? await SupabaseDbService.fetchLeaveBalances(empCode) : null;
+        if (mounted) {
+          setLeaveBalances(Array.isArray(live) ? live : []);
+        }
+      } catch {
+        if (mounted) setLeaveBalances([]);
+      } finally {
+        if (mounted) setLoadingBalances(false);
+      }
+    };
+    loadBalances();
+    return () => { mounted = false; };
+  }, []);
+
+  const openDatePicker = (target: 'START' | 'END') => {
+    const currentVal = target === 'START' ? startDate : endDate;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(currentVal)) {
+      const [y, m] = currentVal.split('-').map(Number);
+      setPickerYear(y);
+      setPickerMonth0(m - 1);
+    }
+    setPickerTarget(target);
+  };
+
+  const handleSelectCalendarDate = (isoDate: string) => {
+    if (pickerTarget === 'START') {
+      setStartDate(isoDate);
+      setValidationErrors((prev) => ({ ...prev, startDateError: undefined, endDateError: undefined }));
+    } else if (pickerTarget === 'END') {
+      setEndDate(isoDate);
+      setValidationErrors((prev) => ({ ...prev, endDateError: undefined }));
+    }
+    setPickerTarget(null);
+  };
+
+  const handleShiftPickerMonth = (delta: number) => {
+    let nextMonth = pickerMonth0 + delta;
+    let nextYear = pickerYear;
+    if (nextMonth < 0) {
+      nextMonth = 11;
+      nextYear -= 1;
+    } else if (nextMonth > 11) {
+      nextMonth = 0;
+      nextYear += 1;
+    }
+    setPickerMonth0(nextMonth);
+    setPickerYear(nextYear);
+  };
+
+  const handleSubmitLeave = () => {
+    if (submittingLeave) return;
+    const check = validateLeaveApplication({
+      startDate,
+      endDate,
+      reason: leaveReason,
+    });
+    if (!check.valid) {
+      setValidationErrors({
+        startDateError: check.startDateError,
+        endDateError: check.endDateError,
+        reasonError: check.reasonError,
+      });
+      return;
+    }
+
+    setSubmittingLeave(true);
+    setValidationErrors({});
+    // No leave_applications table exists in Supabase yet; never falsely claim server submission.
+    Alert.alert(
+      'Server Persistence Unavailable',
+      `Your ${leaveType} request (${formatReadableDate(startDate)} to ${formatReadableDate(endDate)}) passed validation, but the leave_applications backend table is not yet provisioned in Supabase. Please contact HR/Admin to enable server submission.`,
+      [{ text: 'OK', onPress: () => setSubmittingLeave(false) }]
+    );
+  };
+
+  const calendarDays = getCalendarDaysGrid(pickerYear, pickerMonth0);
 
   return (
     <SafeAreaView style={styles.container}>
       <Header title="Leave Balance" subtitle="Entitlements & Applications" showBack onBack={onBack} />
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Table matching Images 28 & 37 */}
         <View style={styles.leaveTableBox}>
           <View style={styles.leaveTableHeaderRow}>
             <Text style={styles.leaveTableHeaderCol1}>Leave Entitlement</Text>
             <Text style={styles.leaveTableHeaderCol2}>BALANCE/MAXIMUM</Text>
           </View>
 
-          {MOCK_LEAVE_BALANCE.map((item, idx) => (
-            <View key={item.code} style={[styles.leaveTableRow, idx % 2 === 1 && { backgroundColor: '#F8FAFC' }]}>
-              <Text style={styles.leaveTypeName}>{item.type}</Text>
-              <Text style={styles.leaveBalanceText}>
-                {item.available}/{item.total}
+          {loadingBalances ? (
+            <View style={{ padding: 20, alignItems: 'center' }}>
+              <ActivityIndicator size="small" color="#2563EB" />
+              <Text style={{ fontSize: 12, color: '#64748B', marginTop: 6 }}>Loading live leave balances...</Text>
+            </View>
+          ) : leaveBalances.length === 0 ? (
+            <View style={{ padding: 18, alignItems: 'center' }}>
+              <Text style={{ fontSize: 12, color: '#64748B', textAlign: 'center' }}>
+                No leave balance record found in Supabase for {currentUser?.employeeCode || 'this employee'}.
               </Text>
             </View>
-          ))}
+          ) : (
+            leaveBalances.map((item, idx) => (
+              <View key={item.code} style={[styles.leaveTableRow, idx % 2 === 1 && { backgroundColor: '#F8FAFC' }]}>
+                <Text style={styles.leaveTypeName}>{item.type}</Text>
+                <Text style={styles.leaveBalanceText}>
+                  {item.available}/{item.total}
+                </Text>
+              </View>
+            ))
+          )}
         </View>
       </ScrollView>
 
-      {/* Bottom Dual Action Buttons matching Images 28 & 37 */}
       <View style={styles.leaveBottomBar}>
         <TouchableOpacity style={styles.recentActivityBtn} onPress={() => setRecentModalVisible(true)}>
           <Text style={styles.recentActivityBtnText}>RECENT ACTIVITY</Text>
         </TouchableOpacity>
-        <TouchableOpacity style={styles.applyLeaveBtn} onPress={() => setApplyModalVisible(true)}>
+        <TouchableOpacity
+          style={styles.applyLeaveBtn}
+          onPress={() => {
+            setValidationErrors({});
+            setApplyModalVisible(true);
+          }}
+        >
           <Text style={styles.applyLeaveBtnText}>APPLY LEAVE</Text>
         </TouchableOpacity>
       </View>
 
-      {/* Apply Leave Modal */}
+      {/* Apply Leave Modal (Keyboard-safe & scrollable) */}
       <Modal visible={applyModalVisible} transparent animationType="slide">
+        <RNKeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          style={styles.modalOverlay}
+        >
+          <View style={[styles.createModalBox, { maxHeight: '90%' }]}>
+            <ScrollView showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
+              <Text style={styles.modalHeaderTitle}>Apply for Leave</Text>
+              <Text style={styles.modalFieldLabel}>Leave Category *</Text>
+              <View style={styles.pillSelectRow}>
+                {['Casual Leave(CL)', 'Sick Leave(SL)', 'Earn Leave(EL)'].map(t => (
+                  <TouchableOpacity
+                    key={t}
+                    style={[styles.pillOption, leaveType === t && styles.pillOptionActive]}
+                    onPress={() => setLeaveType(t)}
+                  >
+                    <Text style={[styles.pillOptionText, leaveType === t && styles.pillOptionTextActive]}>{t}</Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+
+              <Text style={styles.modalFieldLabel}>Start Date *</Text>
+              <TouchableOpacity
+                style={[styles.modalInput, { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }]}
+                onPress={() => openDatePicker('START')}
+              >
+                <Text style={{ fontSize: 13, color: '#0F172A', fontWeight: '600' }}>
+                  {formatReadableDate(startDate)}
+                </Text>
+                <Ionicons name="calendar-outline" size={18} color="#2563EB" />
+              </TouchableOpacity>
+              {validationErrors.startDateError ? (
+                <Text style={{ fontSize: 11, color: '#DC2626', marginTop: 3 }}>{validationErrors.startDateError}</Text>
+              ) : null}
+
+              <Text style={styles.modalFieldLabel}>End Date *</Text>
+              <TouchableOpacity
+                style={[styles.modalInput, { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }]}
+                onPress={() => openDatePicker('END')}
+              >
+                <Text style={{ fontSize: 13, color: '#0F172A', fontWeight: '600' }}>
+                  {formatReadableDate(endDate)}
+                </Text>
+                <Ionicons name="calendar-outline" size={18} color="#2563EB" />
+              </TouchableOpacity>
+              {validationErrors.endDateError ? (
+                <Text style={{ fontSize: 11, color: '#DC2626', marginTop: 3 }}>{validationErrors.endDateError}</Text>
+              ) : null}
+
+              <Text style={styles.modalFieldLabel}>Reason for Leave *</Text>
+              <TextInput
+                style={[styles.modalInput, { minHeight: 72, textAlignVertical: 'top' }]}
+                multiline
+                placeholder="State reason for absence..."
+                placeholderTextColor="#94A3B8"
+                value={leaveReason}
+                onChangeText={(txt) => {
+                  setLeaveReason(txt);
+                  if (txt.trim()) {
+                    setValidationErrors((prev) => ({ ...prev, reasonError: undefined }));
+                  }
+                }}
+              />
+              {validationErrors.reasonError ? (
+                <Text style={{ fontSize: 11, color: '#DC2626', marginTop: 3 }}>{validationErrors.reasonError}</Text>
+              ) : null}
+
+              <View style={[styles.modalBtnRow, { marginTop: 16 }]}>
+                <TouchableOpacity
+                  style={[styles.modalBtn, { backgroundColor: '#94A3B8' }]}
+                  onPress={() => {
+                    setSubmittingLeave(false);
+                    setApplyModalVisible(false);
+                  }}
+                >
+                  <Text style={styles.modalBtnText}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.modalBtn, { backgroundColor: submittingLeave ? '#93C5FD' : '#2563EB' }]}
+                  disabled={submittingLeave}
+                  onPress={handleSubmitLeave}
+                >
+                  <Text style={styles.modalBtnText}>
+                    {submittingLeave ? 'Validating...' : 'Submit Application'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </RNKeyboardAvoidingView>
+      </Modal>
+
+      {/* In-App Calendar Date Picker Modal */}
+      <Modal visible={pickerTarget !== null} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.createModalBox}>
-            <Text style={styles.modalHeaderTitle}>Apply for Leave</Text>
-            <Text style={styles.modalFieldLabel}>Leave Category</Text>
-            <View style={styles.pillSelectRow}>
-              {['Casual Leave(CL)', 'Sick Leave(SL)', 'Earn Leave(EL)'].map(t => (
-                <TouchableOpacity
-                  key={t}
-                  style={[styles.pillOption, leaveType === t && styles.pillOptionActive]}
-                  onPress={() => setLeaveType(t)}
-                >
-                  <Text style={[styles.pillOptionText, leaveType === t && styles.pillOptionTextActive]}>{t}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-
-            <Text style={styles.modalFieldLabel}>Start Date</Text>
-            <TextInput style={styles.modalInput} value={startDate} onChangeText={setStartDate} />
-            <Text style={styles.modalFieldLabel}>End Date</Text>
-            <TextInput style={styles.modalInput} value={endDate} onChangeText={setEndDate} />
-            <Text style={styles.modalFieldLabel}>Reason for Leave</Text>
-            <TextInput
-              style={[styles.modalInput, { height: 60 }]}
-              multiline
-              placeholder="State reason for absence..."
-              value={leaveReason}
-              onChangeText={setLeaveReason}
-            />
-
-            <View style={styles.modalBtnRow}>
-              <TouchableOpacity style={[styles.modalBtn, { backgroundColor: '#94A3B8' }]} onPress={() => setApplyModalVisible(false)}>
-                <Text style={styles.modalBtnText}>Cancel</Text>
+            <Text style={styles.modalHeaderTitle}>
+              Select {pickerTarget === 'START' ? 'Start Date' : 'End Date'}
+            </Text>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+              <TouchableOpacity onPress={() => handleShiftPickerMonth(-1)} style={{ padding: 6 }}>
+                <Ionicons name="chevron-back" size={20} color="#2563EB" />
               </TouchableOpacity>
-              <TouchableOpacity
-                style={[styles.modalBtn, { backgroundColor: '#2563EB' }]}
-                onPress={() => {
-                  setApplyModalVisible(false);
-                  Alert.alert('Leave Application Submitted ✅', `Your application for ${leaveType} has been submitted to your ABM.`);
-                }}
-              >
-                <Text style={styles.modalBtnText}>Submit Application</Text>
+              <Text style={{ fontSize: 14, fontWeight: '800', color: '#0F172A' }}>
+                {CALENDAR_MONTHS[pickerMonth0]} {pickerYear}
+              </Text>
+              <TouchableOpacity onPress={() => handleShiftPickerMonth(1)} style={{ padding: 6 }}>
+                <Ionicons name="chevron-forward" size={20} color="#2563EB" />
               </TouchableOpacity>
             </View>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {calendarDays.map((cd) => {
+                const selectedVal = pickerTarget === 'START' ? startDate : endDate;
+                const isSelected = selectedVal === cd.isoDate;
+                return (
+                  <TouchableOpacity
+                    key={cd.isoDate}
+                    style={{
+                      width: 38,
+                      height: 36,
+                      borderRadius: 8,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      backgroundColor: isSelected ? '#2563EB' : '#F1F5F9',
+                    }}
+                    onPress={() => handleSelectCalendarDate(cd.isoDate)}
+                  >
+                    <Text style={{ fontSize: 12, fontWeight: '700', color: isSelected ? '#FFFFFF' : '#0F172A' }}>
+                      {cd.day}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            <TouchableOpacity style={[styles.detailCloseBtn, { marginTop: 14 }]} onPress={() => setPickerTarget(null)}>
+              <Text style={styles.detailCloseBtnText}>Cancel</Text>
+            </TouchableOpacity>
           </View>
         </View>
       </Modal>
@@ -1787,17 +2021,10 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         <View style={styles.modalOverlay}>
           <View style={styles.createModalBox}>
             <Text style={styles.modalHeaderTitle}>Recent Leave Log</Text>
-            <View style={{ marginVertical: 12 }}>
-              <View style={styles.historyRow}>
-                <Text style={styles.historyType}>Casual Leave (CL)</Text>
-                <Text style={styles.historyDates}>12 Aug 2026 - 13 Aug 2026</Text>
-                <Badge label="Approved" variant="success" />
-              </View>
-              <View style={styles.historyRow}>
-                <Text style={styles.historyType}>Sick Leave (SL)</Text>
-                <Text style={styles.historyDates}>02 Jul 2026</Text>
-                <Badge label="Approved" variant="success" />
-              </View>
+            <View style={{ marginVertical: 14 }}>
+              <Text style={{ fontSize: 12, color: '#64748B', lineHeight: 18 }}>
+                No leave application history is available yet because the `leave_applications` table has not been provisioned in Supabase.
+              </Text>
             </View>
             <TouchableOpacity style={styles.detailCloseBtn} onPress={() => setRecentModalVisible(false)}>
               <Text style={styles.detailCloseBtnText}>Close</Text>
@@ -2589,35 +2816,31 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
                 </Text>
               </View>
               {empGroup.dateGroups.map((group) => (
-                <View key={`${empGroup.employeeId}_${group.date}`} style={[styles.pobSectionCard, { marginBottom: 8 }]}>
-                  <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B', marginBottom: 6 }}>
-                    📅 {group.date} ({group.visits.length})
-                  </Text>
+                <View key={`${empGroup.employeeId}_${group.date}`} style={[styles.dcrDateCard, { marginBottom: 10 }]}>
+                  <View style={styles.dcrDateHeader}>
+                    <Text style={styles.dcrDateHeaderTitle}>📅 {group.date}</Text>
+                    <Text style={styles.dcrDateHeaderCount}>
+                      {group.visits.length} {group.visits.length === 1 ? 'call' : 'calls'}
+                    </Text>
+                  </View>
                   {group.visits.map((item: MonthlyDcrVisitItem) => (
-                    <View key={item.id} style={{ borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingTop: 8, marginTop: 6 }}>
-                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A', flex: 1 }}>
-                          {item.customerName} • {item.customerType}
-                        </Text>
-                        <Text style={{ fontSize: 11, fontWeight: '700', color: item.status === 'COMPLETED' ? '#16A34A' : '#D97706' }}>
-                          {item.status}
-                        </Text>
+                    <View key={item.id} style={styles.dcrVisitCard}>
+                      <View style={styles.dcrVisitTopRow}>
+                        <Text style={styles.dcrVisitCustomer}>{item.customerName}</Text>
+                        <View style={[styles.dcrStatusBadge, item.status === 'COMPLETED' ? styles.dcrStatusDone : styles.dcrStatusOther]}>
+                          <Text style={[styles.dcrStatusText, { color: item.status === 'COMPLETED' ? '#15803D' : '#B45309' }]}>
+                            {item.status}
+                          </Text>
+                        </View>
                       </View>
-                      <Text style={{ fontSize: 11, color: '#1D4ED8', fontWeight: '600', marginTop: 2 }}>
-                        Rep: {item.employeeName}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
-                        Time: {item.visitTime} • Duration: {item.durationMinutes !== null ? `${item.durationMinutes} min` : '—'}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#0F172A', marginTop: 2 }}>
-                        Objective: {item.visitObjective} • POB: ₹{item.pobAmount.toLocaleString('en-IN')}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
-                        Products: {item.productsDiscussed.length > 0 ? item.productsDiscussed.join(', ') : '—'}
-                      </Text>
-                      <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic', marginTop: 2 }}>
-                        Notes: {item.notes}
-                      </Text>
+                      <Text style={styles.dcrFieldLine}>Customer Type: <Text style={styles.dcrFieldVal}>{item.customerType}</Text></Text>
+                      <Text style={styles.dcrFieldLine}>Representative: <Text style={styles.dcrFieldVal}>{item.employeeName}</Text></Text>
+                      <Text style={styles.dcrFieldLine}>Time: <Text style={styles.dcrFieldVal}>{item.visitTime}</Text></Text>
+                      <Text style={styles.dcrFieldLine}>Duration: <Text style={styles.dcrFieldVal}>{item.durationMinutes !== null ? `${item.durationMinutes} minutes` : '—'}</Text></Text>
+                      <Text style={styles.dcrFieldLine}>Objective: <Text style={styles.dcrFieldVal}>{item.visitObjective}</Text></Text>
+                      <Text style={styles.dcrFieldLine}>POB: <Text style={styles.dcrFieldVal}>₹{item.pobAmount.toLocaleString('en-IN')}</Text></Text>
+                      <Text style={styles.dcrFieldLine}>Products: <Text style={styles.dcrFieldVal}>{item.productsDiscussed.length > 0 ? item.productsDiscussed.join(', ') : '—'}</Text></Text>
+                      <Text style={styles.dcrNotesLine}>Notes: {item.notes}</Text>
                     </View>
                   ))}
                 </View>
@@ -2626,32 +2849,30 @@ export const MonthlySummaryScreen: React.FC<{ onBack: () => void }> = ({ onBack 
           ))
         ) : (
           filteredSummary.groupedByDate.map((group: MonthlyDcrDateGroup) => (
-            <View key={group.date} style={[styles.pobSectionCard, { marginBottom: 10 }]}>
-              <Text style={{ fontSize: 12, fontWeight: '800', color: '#1E293B', marginBottom: 6 }}>
-                📅 {group.date} ({group.visits.length} {group.visits.length === 1 ? 'call' : 'calls'})
-              </Text>
+            <View key={group.date} style={[styles.dcrDateCard, { marginBottom: 10 }]}>
+              <View style={styles.dcrDateHeader}>
+                <Text style={styles.dcrDateHeaderTitle}>📅 {group.date}</Text>
+                <Text style={styles.dcrDateHeaderCount}>
+                  {group.visits.length} {group.visits.length === 1 ? 'call' : 'calls'}
+                </Text>
+              </View>
               {group.visits.map((item: MonthlyDcrVisitItem) => (
-                <View key={item.id} style={{ borderTopWidth: 1, borderTopColor: '#E2E8F0', paddingTop: 8, marginTop: 6 }}>
-                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text style={{ fontSize: 13, fontWeight: '700', color: '#0F172A', flex: 1 }}>
-                      {item.customerName} • {item.customerType}
-                    </Text>
-                    <Text style={{ fontSize: 11, fontWeight: '700', color: item.status === 'COMPLETED' ? '#16A34A' : '#D97706' }}>
-                      {item.status}
-                    </Text>
+                <View key={item.id} style={styles.dcrVisitCard}>
+                  <View style={styles.dcrVisitTopRow}>
+                    <Text style={styles.dcrVisitCustomer}>{item.customerName}</Text>
+                    <View style={[styles.dcrStatusBadge, item.status === 'COMPLETED' ? styles.dcrStatusDone : styles.dcrStatusOther]}>
+                      <Text style={[styles.dcrStatusText, { color: item.status === 'COMPLETED' ? '#15803D' : '#B45309' }]}>
+                        {item.status}
+                      </Text>
+                    </View>
                   </View>
-                  <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
-                    Time: {item.visitTime} • Duration: {item.durationMinutes !== null ? `${item.durationMinutes} min` : '—'}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: '#0F172A', marginTop: 2 }}>
-                    Objective: {item.visitObjective} • POB: ₹{item.pobAmount.toLocaleString('en-IN')}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: '#475569', marginTop: 2 }}>
-                    Products: {item.productsDiscussed.length > 0 ? item.productsDiscussed.join(', ') : '—'}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: '#64748B', fontStyle: 'italic', marginTop: 2 }}>
-                    Notes: {item.notes}
-                  </Text>
+                  <Text style={styles.dcrFieldLine}>Customer Type: <Text style={styles.dcrFieldVal}>{item.customerType}</Text></Text>
+                  <Text style={styles.dcrFieldLine}>Time: <Text style={styles.dcrFieldVal}>{item.visitTime}</Text></Text>
+                  <Text style={styles.dcrFieldLine}>Duration: <Text style={styles.dcrFieldVal}>{item.durationMinutes !== null ? `${item.durationMinutes} minutes` : '—'}</Text></Text>
+                  <Text style={styles.dcrFieldLine}>Objective: <Text style={styles.dcrFieldVal}>{item.visitObjective}</Text></Text>
+                  <Text style={styles.dcrFieldLine}>POB: <Text style={styles.dcrFieldVal}>₹{item.pobAmount.toLocaleString('en-IN')}</Text></Text>
+                  <Text style={styles.dcrFieldLine}>Products: <Text style={styles.dcrFieldVal}>{item.productsDiscussed.length > 0 ? item.productsDiscussed.join(', ') : '—'}</Text></Text>
+                  <Text style={styles.dcrNotesLine}>Notes: {item.notes}</Text>
                 </View>
               ))}
             </View>
@@ -2800,6 +3021,20 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
   const [teamEmployees, setTeamEmployees] = useState<any[]>([]);
   const [selectedEmpCode, setSelectedEmpCode] = useState<string>('ALL');
 
+  // Live Attendance Management Dashboard State
+  const [attModalVisible, setAttModalVisible] = useState(false);
+  const [attLoading, setAttLoading] = useState(false);
+  const [attError, setAttError] = useState<string | null>(null);
+  const [attDate, setAttDate] = useState<string>(getBusinessDateStr());
+  const [attSearch, setAttSearch] = useState<string>('');
+  const [attStatusFilter, setAttStatusFilter] = useState<AttendanceDashboardFilters['status']>('ALL');
+  const [attTerritoryFilter, setAttTerritoryFilter] = useState<string>('ALL');
+  const [attGpsFilter, setAttGpsFilter] = useState<'ALL' | 'VERIFIED' | 'EXCEPTION'>('ALL');
+  const [attRawRows, setAttRawRows] = useState<any[]>([]);
+  const [attHolidays, setAttHolidays] = useState<any[]>([]);
+  const [attEmployees, setAttEmployees] = useState<any[]>([]);
+  const [selectedAttDetail, setSelectedAttDetail] = useState<EmployeeAttendanceDashboardItem | null>(null);
+
   useEffect(() => {
     if (isManager) {
       EmployeeService.getEmployees().then(list => {
@@ -2824,22 +3059,73 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
     { id: 'TEAM_SUMMARY', title: 'Team Summary Report', icon: 'people-outline' },
   ];
 
-  const fetchLiveReportData = async (id: string, title: string): Promise<ReportDataPayload> => {
-    const targetCode = selectedEmpCode === 'ALL' ? undefined : selectedEmpCode;
+  const fetchMergedVisitsForReport = async (targetCode?: string) => {
+    let cloudVisits: any[] = [];
+    try {
+      const queryEmp = !targetCode || targetCode === 'ALL'
+        ? (isManager ? 'ALL' : resolveCanonicalEmployeeId(currentUser))
+        : (resolveCanonicalEmployeeId(targetCode) || targetCode);
+      cloudVisits = await SupabaseDbService.fetchVisits(queryEmp, 500, { paginateAll: true });
+    } catch (e) {
+      console.warn('fetchVisits err:', e);
+    }
 
-    if (id === 'ATTENDANCE_REPORT') {
-      // 1. Live Attendance from Supabase & Local Cache
-      let cloudAtt: any[] = [];
-      try {
-        cloudAtt = await SupabaseDbService.fetchAttendanceHistory(targetCode, 40);
-      } catch (e) {
-        console.warn('fetchAttendanceHistory err:', e);
-      }
+    const visitMap = new Map<string, any>();
+    cloudVisits.forEach((v) => {
+      if (v?.id) visitMap.set(v.id, v);
+    });
 
+    const canonicalCurrent = resolveCanonicalEmployeeId(currentUser);
+    const shouldIncludeLocal =
+      !targetCode ||
+      targetCode === 'ALL' ||
+      resolveCanonicalEmployeeId(targetCode) === canonicalCurrent;
+
+    if (shouldIncludeLocal) {
+      const localVisits = await VisitService.getVisits();
+      localVisits.forEach((v) => {
+        if (!visitMap.has(v.id)) {
+          visitMap.set(v.id, {
+            id: v.id,
+            customer_type: v.customerType,
+            doctor_id: v.doctorId,
+            doctor_name: v.doctorName,
+            chemist_id: v.chemistId,
+            chemist_name: v.chemistName,
+            employee_name: v.employeeName,
+            employee_id: v.employeeId,
+            visit_date: v.date,
+            timestamp: v.checkInTimestamp,
+            end_time: v.checkOutTimestamp,
+            duration_minutes: v.visitDurationMinutes,
+            visit_objective: v.visitObjective,
+            products_discussed: v.productsDiscussed,
+            pob_amount: v.pobAmount,
+            status: v.status,
+            notes: v.doctorFeedback || v.discussionNotes,
+            dcr_id: null,
+          });
+        }
+      });
+    }
+
+    return Array.from(visitMap.values());
+  };
+
+  const loadAttendanceDashboardData = async (dateStr: string) => {
+    setAttLoading(true);
+    setAttError(null);
+    try {
+      const empScope = isManager ? (selectedEmpCode === 'ALL' ? 'ALL' : selectedEmpCode) : (currentUser?.employeeCode || currentUser?.id);
+      const [emps, attCloud, hols] = await Promise.all([
+        isManager ? EmployeeService.getEmployees() : Promise.resolve(currentUser ? [currentUser] : []),
+        SupabaseDbService.fetchAttendanceHistory(empScope, 200, { date: dateStr, paginateAll: true }),
+        SupabaseDbService.fetchHolidays(),
+      ]);
       const localAtt = await StorageService.getItem<any[]>(STORAGE_KEYS.ATTENDANCE_LOCAL, []);
       const mergedMap = new Map<string, any>();
-      cloudAtt.forEach(a => mergedMap.set(a.id || a.server_id, a));
-      localAtt.forEach(a => {
+      (attCloud || []).forEach((a: any) => mergedMap.set(a.id || a.server_id, a));
+      localAtt.forEach((a: any) => {
         if (!mergedMap.has(a.id)) {
           mergedMap.set(a.id, {
             id: a.id,
@@ -2855,141 +3141,96 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
           });
         }
       });
-
-      const list = Array.from(mergedMap.values());
-      list.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-
-      const filteredList = targetCode
-        ? list.filter(a => {
-            const codeMatch = (a.employee_id || '').toLowerCase().includes(targetCode.toLowerCase());
-            const nameMatch = (a.employee_name || '').toLowerCase().includes(targetCode.toLowerCase());
-            return codeMatch || nameMatch;
-          })
-        : list;
-
-      const rows: string[][] = filteredList.map(a => {
-        let punchInTime = 'N/A';
-        if (a.punch_in_timestamp) {
-          try {
-            punchInTime = new Date(a.punch_in_timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-          } catch {}
-        }
-        let punchOutTime = 'Active Duty 🟢';
-        if (a.punch_out_timestamp) {
-          try {
-            punchOutTime = new Date(a.punch_out_timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-          } catch {}
-        }
-        const acc = a.accuracy_meters ? `±${Math.round(a.accuracy_meters)}m` : '±15m';
-        const st = a.status === 'PUNCHED_IN' ? 'Punched In 🟢' : 'Shift Ended ✅';
-
-        return [
-          a.date || 'Today',
-          a.employee_name || 'Representative',
-          punchInTime,
-          punchOutTime,
-          a.route_name || 'Assigned Beat',
-          acc,
-          st,
-        ];
-      });
-
-      if (rows.length === 0) {
-        rows.push(['No attendance records found', 'Start shift via Start Working screen', '-', '-', '-', '-', 'Pending']);
-      }
-
-      const verifiedCount = filteredList.filter(a => !a.is_mock_location).length;
-      const activeCount = filteredList.filter(a => a.status === 'PUNCHED_IN').length;
-
-      return {
-        id,
-        title,
-        subtitle: 'Live Cloud Verified GPS Attendance & Punch-In Log',
-        kpis: [
-          { label: 'Total Shifts', value: `${filteredList.length} Records` },
-          { label: 'GPS Verified', value: `${verifiedCount}` },
-          { label: 'Active Shifts', value: `${activeCount}` },
-        ],
-        headers: ['Date', 'Representative', 'Punch-In', 'Punch-Out', 'Route / Beat', 'GPS Acc', 'Shift Status'],
-        rows,
-      };
+      setAttEmployees(emps && emps.length > 0 ? emps : (currentUser ? [currentUser] : []));
+      setAttRawRows(Array.from(mergedMap.values()));
+      setAttHolidays(hols || []);
+    } catch (err: any) {
+      setAttError(err?.message || 'Unable to load attendance dashboard.');
+    } finally {
+      setAttLoading(false);
     }
+  };
 
-    if (id === 'ACTIVITY_REPORT' || id === 'MISSED_CALL_REPORT' || id === 'HOSPITAL_CALL') {
-      // 2. Live Calls from Supabase visits table (paginated)
-      let cloudVisits: any[] = [];
-      try {
-        const queryEmp = targetCode === 'ALL' ? 'ALL' : (resolveCanonicalEmployeeId(targetCode) || targetCode);
-        cloudVisits = await SupabaseDbService.fetchVisits(queryEmp, 500, { paginateAll: true });
-      } catch (e) {
-        console.warn('fetchVisits err:', e);
-      }
+  const shiftAttDate = (deltaDays: number) => {
+    const base = new Date(`${attDate}T12:00:00+05:30`);
+    base.setUTCDate(base.getUTCDate() + deltaDays);
+    const next = getBusinessDateStr(base);
+    setAttDate(next);
+    loadAttendanceDashboardData(next);
+  };
 
-      const localVisits = await VisitService.getVisits();
-      const visitMap = new Map<string, any>();
-      cloudVisits.forEach(v => visitMap.set(v.id, v));
-      localVisits.forEach(v => {
-        if (!visitMap.has(v.id)) {
-          visitMap.set(v.id, {
-            id: v.id,
-            customer_type: v.customerType,
-            doctor_name: v.doctorName,
-            chemist_name: v.chemistName,
-            employee_name: v.employeeName,
-            employee_id: v.employeeId,
-            visit_date: v.date,
-            timestamp: v.checkInTimestamp,
-            end_time: v.checkOutTimestamp,
-            pob_amount: v.pobAmount,
-            status: v.status,
-            notes: v.doctorFeedback || v.discussionNotes,
-          });
-        }
-      });
+  const attDashboard = useMemo(() => {
+    return buildAttendanceDashboard(attEmployees, attRawRows, attHolidays, {
+      date: attDate,
+      searchQuery: attSearch,
+      employeeId: isManager ? selectedEmpCode : resolveCanonicalEmployeeId(currentUser),
+      territory: attTerritoryFilter,
+      status: attStatusFilter,
+      gpsFilter: attGpsFilter,
+    });
+  }, [attEmployees, attRawRows, attHolidays, attDate, attSearch, isManager, selectedEmpCode, currentUser, attTerritoryFilter, attStatusFilter, attGpsFilter]);
 
-      const visitsList = Array.from(visitMap.values());
-      const rows: string[][] = visitsList.map(v => {
-        const cust = v.doctor_name || v.chemist_name || 'Customer';
-        const type = v.customer_type || (v.chemist_name ? 'CHEMIST' : 'DOCTOR');
-        const tsSource = v.end_time || v.timestamp;
-        let timeStr = '';
-        if (tsSource) {
-          try {
-            timeStr = getBusinessTimeStr(new Date(tsSource));
-          } catch {}
-        }
-        const dateDisplay = v.visit_date || (tsSource ? getBusinessDateStr(new Date(tsSource)) : '—');
-        return [
-          cust,
-          type,
-          v.employee_name || 'Representative',
-          dateDisplay,
-          timeStr || 'N/A',
-          `₹${v.pob_amount || 0}`,
-          v.status || 'COMPLETED ✅',
-        ];
-      });
+  const fetchLiveReportData = async (id: string, title: string): Promise<ReportDataPayload> => {
+    const targetCode = selectedEmpCode === 'ALL' ? undefined : selectedEmpCode;
 
-      if (rows.length === 0) {
-        rows.push(['No field calls logged yet', 'Submit calls via Visit Detailing', '-', '-', '-', '₹0', 'Pending']);
-      }
-
-      const docCalls = visitsList.filter(v => (v.customer_type || '').toUpperCase() !== 'CHEMIST').length;
-      const chemCalls = visitsList.filter(v => (v.customer_type || '').toUpperCase() === 'CHEMIST').length;
-      const totalPob = visitsList.reduce((acc, curr) => acc + (Number(curr.pob_amount) || 0), 0);
-
-      return {
-        id,
-        title,
-        subtitle: 'Live Doctor & Chemist Field Calls Logged via RepPulse',
-        kpis: [
-          { label: 'Total Calls', value: `${visitsList.length} Calls` },
-          { label: 'Doctor Calls', value: `${docCalls}` },
-          { label: 'Total POB', value: `₹${totalPob.toLocaleString('en-IN')}` },
-        ],
-        headers: ['Customer Name', 'Type', 'Representative', 'Date', 'Time', 'POB Booked', 'Status'],
-        rows,
-      };
+    if (id === 'ACTIVITY_REPORT') {
+      const visitsList = await fetchMergedVisitsForReport(targetCode);
+      return buildDailyActivityReport(title, visitsList);
+    }
+    if (id === 'HOSPITAL_CALL') {
+      const visitsList = await fetchMergedVisitsForReport(targetCode);
+      return buildHospitalCallReport(title, visitsList);
+    }
+    if (id === 'MISSED_CALL_REPORT') {
+      const visitsList = await fetchMergedVisitsForReport(targetCode);
+      return buildMissedCallReport(title, visitsList);
+    }
+    if (id === 'COVERAGE_REPORT') {
+      const [docs, visitsList] = await Promise.all([
+        DoctorService.getDoctors(),
+        fetchMergedVisitsForReport(targetCode),
+      ]);
+      const scopedDocs = targetCode
+        ? docs.filter((d) => resolveCanonicalEmployeeId(d.assignedToEmployeeId) === resolveCanonicalEmployeeId(targetCode))
+        : docs;
+      return buildTerritoryCoverageReport(title, scopedDocs, visitsList);
+    }
+    if (id === 'FIRM_COVERAGE') {
+      const [firms, visitsList] = await Promise.all([
+        SupabaseDbService.fetchFirms(),
+        fetchMergedVisitsForReport(targetCode),
+      ]);
+      return buildFirmCoverageReport(title, firms || [], visitsList);
+    }
+    if (id === 'SECONDARY_PRIMARY') {
+      const [orders, visitsList] = await Promise.all([
+        SupabaseDbService.fetchOrders(),
+        fetchMergedVisitsForReport(targetCode),
+      ]);
+      const scopedOrders = targetCode
+        ? (orders || []).filter((o) => resolveCanonicalEmployeeId(o.employeeId) === resolveCanonicalEmployeeId(targetCode))
+        : (orders || []);
+      return buildSalesReport(title, scopedOrders, visitsList);
+    }
+    if (id === 'TEAM_SUMMARY') {
+      const empScope = isManager ? (targetCode || 'ALL') : (currentUser?.employeeCode || currentUser?.id);
+      const [emps, attRows, visitsList, orders] = await Promise.all([
+        isManager ? EmployeeService.getEmployees() : Promise.resolve(currentUser ? [currentUser] : []),
+        SupabaseDbService.fetchAttendanceHistory(empScope, 500, { paginateAll: true }),
+        fetchMergedVisitsForReport(targetCode),
+        SupabaseDbService.fetchOrders(),
+      ]);
+      const scopedEmps = targetCode
+        ? (emps || []).filter((e) => resolveCanonicalEmployeeId(e) === resolveCanonicalEmployeeId(targetCode))
+        : (emps || []);
+      return buildTeamSummaryReport(title, scopedEmps, attRows || [], visitsList, orders || []);
+    }
+    if (id === 'PRODUCT_TARGET') {
+      const [products, visitsList] = await Promise.all([
+        SupabaseDbService.fetchProducts(),
+        fetchMergedVisitsForReport(targetCode),
+      ]);
+      return buildProductTargetReport(title, products || [], visitsList);
     }
 
     if (id === 'DOCTOR_PREFERRED_DAY') {
@@ -3076,6 +3317,11 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
   };
 
   const handleOpenReport = async (reportId: string, title: string) => {
+    if (reportId === 'ATTENDANCE_REPORT') {
+      setAttModalVisible(true);
+      await loadAttendanceDashboardData(attDate);
+      return;
+    }
     try {
       setLoadingReport(true);
       const data = await fetchLiveReportData(reportId, title);
@@ -3299,6 +3545,278 @@ export const ReportsHubScreen: React.FC<{ onBack: () => void }> = ({ onBack }) =
             </>
           )}
         </SafeAreaView>
+      </Modal>
+
+      {/* Live Attendance Management Dashboard Modal (Employee-wise, Scalable FlatList) */}
+      <Modal visible={attModalVisible} animationType="slide">
+        <SafeAreaView style={styles.viewerContainer}>
+          <View style={styles.viewerHeader}>
+            <TouchableOpacity style={styles.viewerBackBtn} onPress={() => setAttModalVisible(false)}>
+              <Ionicons name="arrow-back" size={24} color="#ffffff" />
+            </TouchableOpacity>
+            <View style={{ flex: 1, marginLeft: 8 }}>
+              <Text style={styles.viewerHeaderTitle}>Live Attendance Dashboard</Text>
+              <Text style={styles.viewerHeaderSubtitle}>
+                Date: {attDashboard.selectedDate} (Asia/Kolkata)
+              </Text>
+            </View>
+            <TouchableOpacity onPress={() => loadAttendanceDashboardData(attDate)} style={{ padding: 6 }}>
+              <Ionicons name="refresh" size={20} color="#ffffff" />
+            </TouchableOpacity>
+          </View>
+
+          {/* Summary KPI Grid */}
+          <View style={{ padding: 10, backgroundColor: '#F8FAFC', borderBottomWidth: 1, borderColor: '#E2E8F0' }}>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+              {[
+                { label: 'Active Team', val: attDashboard.summary.totalActiveEmployees, color: '#1E293B' },
+                { label: 'Present', val: attDashboard.summary.presentCount, color: '#16A34A' },
+                { label: 'Not Marked', val: attDashboard.summary.notMarkedCount, color: '#D97706' },
+                { label: 'On Holiday', val: attDashboard.summary.onHolidayCount, color: '#2563EB' },
+                { label: 'Active Shift', val: attDashboard.summary.activeShiftsCount, color: '#059669' },
+                { label: 'Completed', val: attDashboard.summary.completedShiftsCount, color: '#475569' },
+                { label: 'GPS Excep.', val: attDashboard.summary.gpsExceptionsCount, color: '#DC2626' },
+                { label: 'Duplicates', val: attDashboard.summary.duplicateExceptionsCount, color: '#B45309' },
+              ].map((s) => (
+                <View
+                  key={s.label}
+                  style={{
+                    width: '23.5%',
+                    backgroundColor: '#FFFFFF',
+                    borderRadius: 8,
+                    paddingVertical: 6,
+                    paddingHorizontal: 4,
+                    alignItems: 'center',
+                    borderWidth: 1,
+                    borderColor: '#E2E8F0',
+                  }}
+                >
+                  <Text style={{ fontSize: 15, fontWeight: '900', color: s.color }}>{s.val}</Text>
+                  <Text style={{ fontSize: 9, fontWeight: '700', color: '#64748B', textAlign: 'center' }}>{s.label}</Text>
+                </View>
+              ))}
+            </View>
+
+            {/* Date Selector + Search */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 8 }}>
+              <TouchableOpacity
+                onPress={() => shiftAttDate(-1)}
+                style={{ paddingHorizontal: 10, paddingVertical: 6, backgroundColor: '#E2E8F0', borderRadius: 6 }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#0F172A' }}>◀ Prev</Text>
+              </TouchableOpacity>
+              <TextInput
+                style={{
+                  flex: 1,
+                  backgroundColor: '#FFFFFF',
+                  borderWidth: 1,
+                  borderColor: '#CBD5E1',
+                  borderRadius: 6,
+                  paddingHorizontal: 8,
+                  paddingVertical: 5,
+                  fontSize: 12,
+                  textAlign: 'center',
+                  color: '#0F172A',
+                }}
+                value={attDate}
+                onChangeText={setAttDate}
+                onSubmitEditing={() => loadAttendanceDashboardData(attDate)}
+                placeholder="YYYY-MM-DD"
+              />
+              <TouchableOpacity
+                onPress={() => {
+                  const today = getBusinessDateStr();
+                  setAttDate(today);
+                  loadAttendanceDashboardData(today);
+                }}
+                style={{ paddingHorizontal: 10, paddingVertical: 6, backgroundColor: '#EFF6FF', borderRadius: 6 }}
+              >
+                <Text style={{ fontSize: 12, fontWeight: '700', color: '#2563EB' }}>Today</Text>
+              </TouchableOpacity>
+            </View>
+
+            <TextInput
+              style={{
+                marginTop: 6,
+                backgroundColor: '#FFFFFF',
+                borderWidth: 1,
+                borderColor: '#CBD5E1',
+                borderRadius: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 6,
+                fontSize: 12,
+                color: '#0F172A',
+              }}
+              placeholder="Search employee name, code, or territory..."
+              placeholderTextColor="#94A3B8"
+              value={attSearch}
+              onChangeText={setAttSearch}
+            />
+
+            {/* Status & GPS Filter Chips */}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 6 }}>
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                {(
+                  [
+                    { id: 'ALL', label: 'All' },
+                    { id: 'PRESENT', label: 'Present' },
+                    { id: 'NOT_MARKED', label: 'Not Marked' },
+                    { id: 'ACTIVE_SHIFT', label: 'Active Shift' },
+                    { id: 'COMPLETED_SHIFT', label: 'Completed' },
+                    { id: 'GPS_EXCEPTION', label: 'GPS Exception' },
+                    { id: 'DUPLICATE', label: 'Duplicate Punch-In' },
+                  ] as const
+                ).map((st) => (
+                  <TouchableOpacity
+                    key={st.id}
+                    style={[styles.pillOption, attStatusFilter === st.id && styles.pillOptionActive]}
+                    onPress={() => setAttStatusFilter(st.id)}
+                  >
+                    <Text style={[styles.pillOptionText, attStatusFilter === st.id && styles.pillOptionTextActive]}>
+                      {st.label}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </View>
+            </ScrollView>
+
+            {attDashboard.territories.length > 1 && (
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 6 }}>
+                <View style={{ flexDirection: 'row', gap: 6 }}>
+                  {['ALL', ...attDashboard.territories].map((t) => (
+                    <TouchableOpacity
+                      key={t}
+                      style={[styles.pillOption, attTerritoryFilter === t && styles.pillOptionActive]}
+                      onPress={() => setAttTerritoryFilter(t)}
+                    >
+                      <Text style={[styles.pillOptionText, attTerritoryFilter === t && styles.pillOptionTextActive]}>
+                        {t === 'ALL' ? 'All Territories' : t}
+                      </Text>
+                    </TouchableOpacity>
+                  ))}
+                </View>
+              </ScrollView>
+            )}
+          </View>
+
+          {attLoading ? (
+            <View style={{ padding: 24, alignItems: 'center' }}>
+              <ActivityIndicator size="small" color="#2563EB" />
+              <Text style={{ fontSize: 12, color: '#64748B', marginTop: 6 }}>Loading employee attendance...</Text>
+            </View>
+          ) : attError ? (
+            <View style={{ padding: 16 }}>
+              <Text style={{ fontSize: 12, color: '#DC2626' }}>{attError}</Text>
+            </View>
+          ) : (
+            <FlatList
+              data={attDashboard.items}
+              keyExtractor={(item) => item.employeeId}
+              contentContainerStyle={{ padding: 12, paddingBottom: 40, gap: 10 }}
+              ListEmptyComponent={
+                <View style={{ padding: 24, alignItems: 'center' }}>
+                  <Text style={{ fontSize: 13, color: '#64748B' }}>No employees match the selected attendance filters.</Text>
+                </View>
+              }
+              renderItem={({ item }) => (
+                <TouchableOpacity
+                  style={styles.dcrDateCard}
+                  onPress={() => setSelectedAttDetail(item)}
+                  activeOpacity={0.85}
+                >
+                  <View style={styles.dcrVisitTopRow}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.dcrVisitCustomer}>{item.employeeName}</Text>
+                      <Text style={{ fontSize: 11, color: '#64748B' }}>
+                        {item.employeeCode} • {item.territory}
+                      </Text>
+                    </View>
+                    <View
+                      style={[
+                        styles.dcrStatusBadge,
+                        item.attendanceStatus === 'Present'
+                          ? styles.dcrStatusDone
+                          : { backgroundColor: '#FEF3C7' },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.dcrStatusText,
+                          { color: item.attendanceStatus === 'Present' ? '#15803D' : '#B45309' },
+                        ]}
+                      >
+                        {item.attendanceStatus}
+                      </Text>
+                    </View>
+                  </View>
+                  <Text style={styles.dcrFieldLine}>
+                    Punch-in: <Text style={styles.dcrFieldVal}>{item.punchInTime}</Text> • Punch-out:{' '}
+                    <Text style={styles.dcrFieldVal}>{item.punchOutTime}</Text>
+                  </Text>
+                  <Text style={styles.dcrFieldLine}>
+                    Shift: <Text style={styles.dcrFieldVal}>{item.shiftStatus}</Text> • GPS:{' '}
+                    <Text style={styles.dcrFieldVal}>{item.gpsStatus} ({item.gpsAccuracyText})</Text>
+                  </Text>
+                  {item.hasDuplicatePunchIn && (
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: '#B45309', marginTop: 4 }}>
+                      ⚠ Duplicate Punch-In Detected ({item.duplicateCount} records — tap for details)
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              )}
+            />
+          )}
+        </SafeAreaView>
+      </Modal>
+
+      {/* Employee Attendance Detail Modal */}
+      <Modal visible={selectedAttDetail !== null} transparent animationType="slide">
+        <View style={styles.modalOverlay}>
+          <View style={[styles.createModalBox, { maxHeight: '88%' }]}>
+            {selectedAttDetail && (
+              <ScrollView showsVerticalScrollIndicator={false}>
+                <Text style={styles.modalHeaderTitle}>{selectedAttDetail.employeeName}</Text>
+                <Text style={styles.dcrFieldLine}>Code: <Text style={styles.dcrFieldVal}>{selectedAttDetail.employeeCode}</Text></Text>
+                <Text style={styles.dcrFieldLine}>Territory: <Text style={styles.dcrFieldVal}>{selectedAttDetail.territory}</Text></Text>
+                <Text style={styles.dcrFieldLine}>Date: <Text style={styles.dcrFieldVal}>{selectedAttDetail.selectedDate}</Text></Text>
+                <Text style={styles.dcrFieldLine}>Attendance: <Text style={styles.dcrFieldVal}>{selectedAttDetail.attendanceStatus}</Text></Text>
+                <Text style={styles.dcrFieldLine}>Shift: <Text style={styles.dcrFieldVal}>{selectedAttDetail.shiftStatus}</Text> ({selectedAttDetail.shiftDurationText})</Text>
+                <Text style={styles.dcrFieldLine}>Punch-In: <Text style={styles.dcrFieldVal}>{selectedAttDetail.punchInTime}</Text></Text>
+                <Text style={styles.dcrFieldLine}>Punch-Out: <Text style={styles.dcrFieldVal}>{selectedAttDetail.punchOutTime}</Text></Text>
+                <Text style={styles.dcrFieldLine}>Route / Beat: <Text style={styles.dcrFieldVal}>{selectedAttDetail.routeName}</Text></Text>
+                <Text style={styles.dcrFieldLine}>GPS: <Text style={styles.dcrFieldVal}>{selectedAttDetail.gpsStatus} ({selectedAttDetail.gpsAccuracyText})</Text></Text>
+
+                {selectedAttDetail.hasDuplicatePunchIn && (
+                  <View style={{ marginTop: 10, padding: 10, backgroundColor: '#FFFBEB', borderRadius: 8, borderWidth: 1, borderColor: '#FDE68A' }}>
+                    <Text style={{ fontSize: 12, fontWeight: '800', color: '#B45309' }}>
+                      Duplicate Punch-In Exception ({selectedAttDetail.duplicateCount} rows on {selectedAttDetail.selectedDate})
+                    </Text>
+                    {selectedAttDetail.recordsForDate.map((rec: any) => (
+                      <Text key={rec.id} style={{ fontSize: 11, color: '#78350F', marginTop: 3 }}>
+                        • ID: {rec.id} | {rec.punch_in_timestamp ? getBusinessTimeStr(new Date(rec.punch_in_timestamp)) : '—'} | {rec.status}
+                      </Text>
+                    ))}
+                  </View>
+                )}
+
+                <Text style={[styles.modalFieldLabel, { marginTop: 12 }]}>Recent Attendance History</Text>
+                {selectedAttDetail.recentHistory.length === 0 ? (
+                  <Text style={{ fontSize: 11, color: '#64748B' }}>No recent attendance records found.</Text>
+                ) : (
+                  selectedAttDetail.recentHistory.slice(0, 8).map((h: any) => (
+                    <Text key={h.id} style={{ fontSize: 11, color: '#334155', marginTop: 3 }}>
+                      • {h.date} — {h.status} ({h.route_name || 'Beat'})
+                    </Text>
+                  ))
+                )}
+
+                <TouchableOpacity style={[styles.detailCloseBtn, { marginTop: 14 }]} onPress={() => setSelectedAttDetail(null)}>
+                  <Text style={styles.detailCloseBtnText}>Close</Text>
+                </TouchableOpacity>
+              </ScrollView>
+            )}
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );
@@ -4077,15 +4595,54 @@ const styles = StyleSheet.create({
   modalCancelBtn: { alignItems: 'center', paddingVertical: 10, marginTop: 8 },
   modalCancelText: { color: '#64748B', fontWeight: '700', fontSize: 13 },
 
-  gaugesContainer: { flexDirection: 'row', gap: 10, marginBottom: 14 },
+  gaugesContainer: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 10, marginBottom: 14 },
   gaugeCard: {
-    flex: 1,
+    width: '48%',
     backgroundColor: '#ffffff',
     borderRadius: radius.md,
-    padding: 16,
+    padding: 12,
     alignItems: 'center',
     ...shadows.sm,
   },
+  dcrDateCard: {
+    width: '100%',
+    backgroundColor: '#ffffff',
+    borderRadius: radius.md,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    ...shadows.sm,
+  },
+  dcrDateHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  dcrDateHeaderTitle: { fontSize: 13, fontWeight: '800', color: '#0F172A' },
+  dcrDateHeaderCount: { fontSize: 11, fontWeight: '700', color: '#2563EB' },
+  dcrVisitCard: {
+    borderTopWidth: 1,
+    borderTopColor: '#E2E8F0',
+    paddingTop: 10,
+    marginTop: 8,
+    width: '100%',
+  },
+  dcrVisitTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'flex-start',
+    gap: 8,
+    marginBottom: 4,
+  },
+  dcrVisitCustomer: { fontSize: 14, fontWeight: '800', color: '#0F172A', flex: 1, flexShrink: 1 },
+  dcrStatusBadge: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12 },
+  dcrStatusDone: { backgroundColor: '#DCFCE7' },
+  dcrStatusOther: { backgroundColor: '#FEF3C7' },
+  dcrStatusText: { fontSize: 10, fontWeight: '800' },
+  dcrFieldLine: { fontSize: 12, color: '#64748B', marginTop: 3, flexShrink: 1 },
+  dcrFieldVal: { color: '#0F172A', fontWeight: '600' },
+  dcrNotesLine: { fontSize: 12, color: '#475569', fontStyle: 'italic', marginTop: 4, flexShrink: 1 },
   circleDial: {
     width: 70,
     height: 70,

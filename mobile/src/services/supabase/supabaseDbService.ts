@@ -1433,22 +1433,63 @@ export class SupabaseDbService {
     }
   }
 
-  public static async fetchAttendanceHistory(employeeIdOrCode?: string, limit: number = 50): Promise<any[]> {
+  public static async fetchAttendanceHistory(
+    employeeIdOrCode?: string,
+    limit: number = 50,
+    options?: { date?: string; startDate?: string; endDate?: string; paginateAll?: boolean }
+  ): Promise<any[]> {
     if (!this.isConnected()) return [];
     try {
-      let url = `${SUPABASE_CONFIG.url}/rest/v1/attendance?order=date.desc,punch_in_timestamp.desc&limit=${limit}`;
+      let baseUrl = `${SUPABASE_CONFIG.url}/rest/v1/attendance?order=date.desc,punch_in_timestamp.desc`;
       if (employeeIdOrCode && employeeIdOrCode !== 'ALL') {
-        const clean = employeeIdOrCode.trim();
-        const codeClean = clean.startsWith('usr-') ? clean.replace('usr-', '').toUpperCase() : clean;
-        const idClean = clean.startsWith('usr-') ? clean : `usr-${clean.toLowerCase()}`;
-        url += `&or=(employee_id.eq.${encodeURIComponent(clean)},employee_id.eq.${encodeURIComponent(codeClean)},employee_id.eq.${encodeURIComponent(idClean)},employee_name.ilike.%25${encodeURIComponent(clean)}%25)`;
+        const canonical = resolveCanonicalEmployeeId(employeeIdOrCode);
+        const codeClean = canonical.startsWith('usr-') ? canonical.replace('usr-', '').toUpperCase() : canonical;
+        const refs = Array.from(new Set([canonical, codeClean].filter(Boolean)));
+        if (refs.length > 0) {
+          const inList = refs.map((r) => `employee_id.eq.${encodeURIComponent(r)}`).join(',');
+          baseUrl += `&or=(${inList})`;
+        }
       }
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: await this.getHeaders(),
-      });
-      if (!res.ok) return [];
-      return await res.json();
+      if (options?.date) {
+        baseUrl += `&date=eq.${encodeURIComponent(options.date)}`;
+      } else {
+        if (options?.startDate) baseUrl += `&date=gte.${encodeURIComponent(options.startDate)}`;
+        if (options?.endDate) baseUrl += `&date=lte.${encodeURIComponent(options.endDate)}`;
+      }
+
+      if (!options?.paginateAll) {
+        const res = await fetch(`${baseUrl}&limit=${limit}`, {
+          method: 'GET',
+          headers: await this.getHeaders(),
+        });
+        if (!res.ok) return [];
+        const data = await res.json();
+        return Array.isArray(data) ? data : [];
+      }
+
+      const pageSize = Math.min(Math.max(limit || 200, 1), 500);
+      const allRows: any[] = [];
+      const seenIds = new Set<string>();
+      let offset = 0;
+      const MAX_PAGES = 50;
+
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const res = await fetch(`${baseUrl}&limit=${pageSize}&offset=${offset}`, {
+          method: 'GET',
+          headers: await this.getHeaders(),
+        });
+        if (!res.ok) break;
+        const batch = await res.json();
+        if (!Array.isArray(batch) || batch.length === 0) break;
+        for (const row of batch) {
+          if (row?.id && seenIds.has(row.id)) continue;
+          if (row?.id) seenIds.add(row.id);
+          allRows.push(row);
+        }
+        if (batch.length < pageSize) break;
+        offset += batch.length;
+      }
+      return allRows;
     } catch (err) {
       console.warn('[Supabase] fetchAttendanceHistory error:', err);
       return [];

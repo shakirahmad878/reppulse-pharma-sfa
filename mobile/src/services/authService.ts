@@ -60,7 +60,11 @@ export class AuthService {
 
       if (!res.ok) {
         console.warn('[AuthService] Token refresh rejected:', res.status);
-        await this.clearSupabaseSession();
+        // Only invalidate local session on definitive auth rejection (400/401/403),
+        // never on transient 5xx server or gateway errors.
+        if (res.status === 400 || res.status === 401 || res.status === 403) {
+          await this.clearSupabaseSession();
+        }
         return null;
       }
 
@@ -685,6 +689,9 @@ export class AuthService {
       email: u.email || localMatch?.email || '',
       territory: u.territory || localMatch?.territory || 'Barak Valley',
       headquarter: u.headquarter || localMatch?.headquarter || 'Silchar HQ',
+      assignedRouteIds: Array.isArray(u.assigned_route_ids)
+        ? u.assigned_route_ids
+        : localMatch?.assignedRouteIds || [],
       sessionDate: todayStr,
       loginTimestamp: now.getTime(),
       token: authAccessToken,

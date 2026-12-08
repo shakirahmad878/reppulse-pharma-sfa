@@ -17,6 +17,7 @@ import { colors, typography, spacing } from '../constants/theme';
 import { AuthService } from '../services/authService';
 import { AttendanceService } from '../services/attendanceService';
 import { SyncService } from '../services/sync/syncService';
+import { TelemetryRecoveryManager } from '../services/location/telemetryRecoveryManager';
 import { NetworkBanner } from '../components/common/NetworkBanner';
 import { DrawerMenu } from '../components/navigation/DrawerMenu';
 
@@ -92,6 +93,10 @@ export const RootNavigator: React.FC = () => {
       // Auto-flush any pending offline calls, attendance, or orders in background
       SyncService.processQueue().catch(() => {});
 
+      // Recover active GPS background tracking & flush telemetry queue on startup
+      TelemetryRecoveryManager.recoverTrackingAndFlush('STARTUP').catch(() => {});
+      TelemetryRecoveryManager.startForegroundConnectivityMonitor();
+
       // If user is a field representative and has not punched in today, require Start Working
       if (user && user.role === 'MEDICAL_REP') {
         const att = await AttendanceService.getTodayAttendance();
@@ -121,6 +126,7 @@ export const RootNavigator: React.FC = () => {
       if (nextState === 'active') {
         // Auto-flush pending queue whenever app resumes
         SyncService.processQueue().catch(() => {});
+        TelemetryRecoveryManager.recoverTrackingAndFlush('FOREGROUND_RESUME').catch(() => {});
 
         const check = await AuthService.checkAutoLogout();
         if (check.autoLoggedOut) {
@@ -137,6 +143,7 @@ export const RootNavigator: React.FC = () => {
     return () => {
       clearInterval(timer);
       appStateSub.remove();
+      TelemetryRecoveryManager.stopForegroundConnectivityMonitor();
     };
   }, []);
 

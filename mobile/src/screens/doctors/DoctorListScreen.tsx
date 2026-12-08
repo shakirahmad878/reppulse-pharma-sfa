@@ -1527,4 +1527,10 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#15803D',
   },
+  chipRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 12,
+  },
 });

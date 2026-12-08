@@ -4805,4 +4805,6 @@ const styles = StyleSheet.create({
   notifRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 4 },
   notifTitle: { fontSize: 13, fontWeight: '700', color: colors.textPrimary, marginLeft: 6 },
   notifSub: { fontSize: 11, color: '#64748B', marginLeft: 26 },
+  statusPillText: { fontSize: 10, fontWeight: '800' },
+  modalSubtitle: { fontSize: 12, color: '#64748B', marginTop: 2 },
 });

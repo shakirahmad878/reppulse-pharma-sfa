@@ -58,12 +58,15 @@ export function getCardinalDirection(bearingDegrees: number | null | undefined):
 /**
  * Determines exact location freshness tier and human-readable time elapsed.
  * Thresholds based on 15-minute standard telemetry:
- *  - 0 to 5 mins:   LIVE (🟢 Real-time fix)
- *  - 5 to 15 mins:  RECENT (🔵 Fresh standard telemetry)
- *  - 15 to 60 mins: DELAYED (🟡 Device background/Doze latency)
- *  - > 60 mins:     STALE / OFFLINE (⚪ Last known location)
+ *  - 0 to 5 mins (and accuracy <= 100m): LIVE
+ *  - 5 to 20 mins (or >100m within 5m):  RECENT
+ *  - 20 to 60 mins:                      DELAYED
+ *  - > 60 mins:                          STALE
  */
-export function determineLocationFreshness(timestampIso: string | null | undefined): {
+export function determineLocationFreshness(
+  timestampIso: string | null | undefined,
+  accuracyMeters?: number | null
+): {
   status: LocationFreshness;
   diffMinutes: number;
   timeAgoText: string;
@@ -100,10 +103,11 @@ export function determineLocationFreshness(timestampIso: string | null | undefin
     timeAgoText = `${diffDays} days ago`;
   }
 
+  const accuracyOk = typeof accuracyMeters !== 'number' || accuracyMeters <= 100;
   let status: LocationFreshness = 'STALE';
-  if (diffMinutes <= 5) {
+  if (diffMinutes <= 5 && accuracyOk) {
     status = 'LIVE';
-  } else if (diffMinutes <= 15) {
+  } else if (diffMinutes <= 20) {
     status = 'RECENT';
   } else if (diffMinutes <= 60) {
     status = 'DELAYED';

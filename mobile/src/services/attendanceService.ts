@@ -192,11 +192,14 @@ export class AttendanceService {
       }
     }
 
-    // Start background telemetry bound to this attendance session
+    // Start background telemetry bound to this attendance session and capture structured result
     const { BackgroundTelemetryManager } = require('./location/backgroundTelemetry');
-    await BackgroundTelemetryManager.startTracking(attendanceId);
+    const trackingResult = await BackgroundTelemetryManager.startTracking(attendanceId, {
+      forceRestartIfRegistered: true,
+      sourceTrigger: 'PUNCH_IN',
+    });
 
-    return newRecord;
+    return Object.assign(newRecord, { trackingResult });
   }
 
   public static async punchOut(): Promise<void> {
@@ -206,7 +209,7 @@ export class AttendanceService {
     const records = await StorageService.getItem<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE_LOCAL, []);
     
     for (const r of records) {
-      if (r.date === today && (r.employeeId === currentEmpId || !currentEmpId) && r.status === 'PUNCHED_IN') {
+      if ((r.date === today || !r.punchOutTimestamp) && (r.employeeId === currentEmpId || !currentEmpId) && r.status === 'PUNCHED_IN') {
         r.status = 'PUNCHED_OUT';
         r.punchOutTimestamp = new Date().toISOString();
         r.syncStatus = 'PENDING';
@@ -224,6 +227,6 @@ export class AttendanceService {
 
     await StorageService.setItem(STORAGE_KEYS.ATTENDANCE_LOCAL, records);
     const { BackgroundTelemetryManager } = require('./location/backgroundTelemetry');
-    await BackgroundTelemetryManager.stopTracking();
+    await BackgroundTelemetryManager.stopTracking('PUNCH_OUT');
   }
 }

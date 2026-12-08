@@ -14,6 +14,7 @@ import { Doctor, UserProfile, AttendanceRecord, VisitRecord, LateLoginRequest, T
 import { getBusinessDateStr } from '../../utils/dateUtils';
 import { resolveCanonicalEmployeeId } from '../../utils/visitStatusUtils';
 import { determineLocationFreshness, LocationFreshness } from '../../utils/geoUtils';
+import { shouldUpdateLiveAttendanceCache } from '../location/locationValidator';
 import { StorageService, STORAGE_KEYS } from '../storageService';
 import { AuthService } from '../authService';
 import { DivisionService } from '../divisionService';
@@ -49,6 +50,7 @@ export interface FleetLiveLocationItem {
   bearingDegrees: number | null;
   batteryPercentage: number | null;
   lastRecordedAt: string | null;
+  lastReceivedAt: string | null;
   isMockLocation: boolean;
   timeAgoText: string;
 }
@@ -332,6 +334,7 @@ export class SupabaseDbService {
     doctorName: string;
     reason: string;
     requestedBy: string;
+    requestedByEmployeeId?: string;
     district?: string;
   }): Promise<string> {
     const id = `del_req_${Date.now()}`;
@@ -843,13 +846,26 @@ export class SupabaseDbService {
         };
       }
 
-      // 2. Update latest coordinates on attendance cache
-      await this.updateEmployeeLiveLocation(
-        record.employee_id,
-        record.latitude,
-        record.longitude,
-        record.accuracy_meters
-      );
+      // 2. Update latest coordinates on attendance cache ONLY if incoming capture timestamp
+      // is newer than or equal to the latest stored telemetry & attendance timestamps
+      const [latestTel, latestAtt] = await Promise.all([
+        this.getLatestEmployeeTelemetry(record.employee_id).catch(() => null),
+        this.getLatestEmployeeLocation(record.employee_id).catch(() => null),
+      ]);
+      if (
+        shouldUpdateLiveAttendanceCache(
+          record.recorded_at,
+          latestTel?.recorded_at || null,
+          latestAtt?.punch_in_timestamp || null
+        )
+      ) {
+        await this.updateEmployeeLiveLocation(
+          record.employee_id,
+          record.latitude,
+          record.longitude,
+          record.accuracy_meters
+        );
+      }
 
       return { ok: true, retryable: false, status: res.status };
     } catch (err: any) {
@@ -1117,7 +1133,7 @@ export class SupabaseDbService {
 
       // 3. Location Freshness Rating with 4-Tier Protection
       if (lat !== null && lng !== null && lastTime) {
-        const freshness = determineLocationFreshness(lastTime);
+        const freshness = determineLocationFreshness(lastTime, accuracy);
         locationStatus = freshness.status as any;
       } else {
         locationStatus = 'LOCATION_UNAVAILABLE';
@@ -1201,12 +1217,17 @@ export class SupabaseDbService {
       }
 
       try {
-        const telRes = await fetch(
-          `${SUPABASE_CONFIG.url}/rest/v1/location_telemetry?order=recorded_at.desc&limit=200`,
-          { method: 'GET', headers: await this.getHeaders() }
-        );
-        if (telRes.ok) {
-          recentTelemetry = await telRes.json();
+        // Fetch latest telemetry per employee in bounded concurrent batches so high-volume
+        // employees never crowd out other reps in a global limit=200 query.
+        const BATCH_SIZE = 15;
+        for (let i = 0; i < employees.length; i += BATCH_SIZE) {
+          const batch = employees.slice(i, i + BATCH_SIZE);
+          const batchResults = await Promise.all(
+            batch.map((emp) => this.getLatestEmployeeTelemetry(emp.id || emp.employeeCode).catch(() => null))
+          );
+          for (const tel of batchResults) {
+            if (tel) recentTelemetry.push(tel);
+          }
         }
       } catch (err) {
         console.warn('[Supabase] fetchFleetLiveLocations telemetry error:', err);
@@ -1260,6 +1281,7 @@ export class SupabaseDbService {
       let bearingDegrees: number | null = null;
       let battery: number | null = null;
       let lastTime: string | null = null;
+      let lastReceivedTime: string | null = null;
       let isMock = false;
 
       const telTime = tel?.recorded_at ? new Date(tel.recorded_at).getTime() : 0;
@@ -1273,6 +1295,7 @@ export class SupabaseDbService {
         bearingDegrees = tel.bearing_degrees ? Number(tel.bearing_degrees) : null;
         battery = tel.battery_percentage ?? null;
         lastTime = tel.recorded_at;
+        lastReceivedTime = (tel as any).received_at || null;
         isMock = tel.provider === 'mock' || Boolean(tel.is_mock_location);
       } else if (attTime > 0 && att && att.latitude && att.longitude) {
         lat = Number(att.latitude);
@@ -1280,10 +1303,11 @@ export class SupabaseDbService {
         accuracy = att.accuracy_meters ? Number(att.accuracy_meters) : null;
         battery = att.battery_percentage ?? null;
         lastTime = att.punch_in_timestamp;
+        lastReceivedTime = att.created_at || null;
         isMock = Boolean(att.is_mock_location);
       }
 
-      const freshness = determineLocationFreshness(lastTime);
+      const freshness = determineLocationFreshness(lastTime, accuracy);
 
       result.push({
         employeeId: emp.id,
@@ -1302,6 +1326,7 @@ export class SupabaseDbService {
         bearingDegrees,
         batteryPercentage: battery,
         lastRecordedAt: lastTime,
+        lastReceivedAt: lastReceivedTime,
         isMockLocation: isMock,
         timeAgoText: freshness.timeAgoText,
       });

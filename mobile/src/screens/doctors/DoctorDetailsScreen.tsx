@@ -1724,4 +1724,10 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#1E40AF',
   },
+  modalTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#0F172A',
+    marginBottom: 4,
+  },
 });

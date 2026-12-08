@@ -1,31 +1,4 @@
-declare module 'react-native' {
-  export const View: any;
-  export const Text: any;
-  export const TextInput: any;
-  export const TouchableOpacity: any;
-  export const ScrollView: any;
-  export const FlatList: any;
-  export const SafeAreaView: any;
-  export const StatusBar: any;
-  export const StyleSheet: any;
-  export const Alert: any;
-  export const BackHandler: any;
-  export const ActivityIndicator: any;
-  export const RefreshControl: any;
-  export const Modal: any;
-  export const TouchableWithoutFeedback: any;
-  export const Dimensions: any;
-  export const ToastAndroid: any;
-  export const Platform: any;
-  export const Image: any;
-  export const ImageBackground: any;
-  export const Linking: any;
-  export const AppState: any;
-  export type AppStateStatus = any;
-  export type TextInputProps = any;
-  export type ViewStyle = any;
-  export type TextStyle = any;
-}
+// React Native 0.74.5 ships first-party types in node_modules/react-native/types/index.d.ts.
 
 declare module 'expo-location' {
   export enum Accuracy {

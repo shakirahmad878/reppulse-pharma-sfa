@@ -21,6 +21,9 @@ import { Card } from '../../components/common/Card';
 import { Badge } from '../../components/common/Badge';
 import { Button } from '../../components/common/Button';
 import { LocationService, LocationResult } from '../../services/location/locationService';
+import { LocationHealthMonitor, TelemetryDiagnosticsState } from '../../services/location/locationHealthMonitor';
+import { TelemetryRecoveryManager } from '../../services/location/telemetryRecoveryManager';
+import { TelemetryQueue } from '../../services/location/telemetryQueue';
 import { AttendanceService } from '../../services/attendanceService';
 import { AuthService } from '../../services/authService';
 import { TourPlanComplianceService } from '../../services/tourPlanComplianceService';
@@ -177,6 +180,7 @@ export const AttendanceScreen: React.FC<AttendanceScreenProps> = ({ onBack, isMa
     setIsPunchedIn(today.isPunchedIn);
     setPunchInTime(today.punchInTime);
     setTodayRecord(today.record);
+    await refreshTelemetryDiagnostics();
     if (today.record?.selfieBase64OrUri) {
       setSelfieUri(today.record.selfieBase64OrUri);
     }
@@ -317,6 +321,33 @@ export const AttendanceScreen: React.FC<AttendanceScreenProps> = ({ onBack, isMa
   };
 
   const [lateApproved, setLateApproved] = useState(false);
+  const [telemetryDiag, setTelemetryDiag] = useState<TelemetryDiagnosticsState | null>(null);
+  const [retryingTracking, setRetryingTracking] = useState(false);
+
+  const refreshTelemetryDiagnostics = async () => {
+    try {
+      const [diag, stats] = await Promise.all([
+        LocationHealthMonitor.getDiagnostics(),
+        TelemetryQueue.getStats(),
+      ]);
+      setTelemetryDiag({ ...diag, pendingQueueCount: stats.pending });
+    } catch {}
+  };
+
+  const handleRetryTracking = async () => {
+    setRetryingTracking(true);
+    try {
+      const res = await TelemetryRecoveryManager.recoverTrackingAndFlush('MANUAL_RETRY');
+      await refreshTelemetryDiagnostics();
+      if (res.trackingActive) {
+        Alert.alert('Tracking Recovered ✅', 'Background GPS tracking is now active.');
+      } else {
+        Alert.alert('Tracking Needs Attention', res.reason || 'Unable to start background GPS tracking.');
+      }
+    } finally {
+      setRetryingTracking(false);
+    }
+  };
 
   const handlePunchIn = async () => {
     console.log('[START_WORK_INITIATED] Starting attendance check...');
@@ -393,12 +424,22 @@ export const AttendanceScreen: React.FC<AttendanceScreenProps> = ({ onBack, isMa
     setTodayRecord(newRecord);
     const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     setPunchInTime(nowTime);
+    await refreshTelemetryDiagnostics();
 
-    Alert.alert(
-      'Punch In Successful ✅',
-      `Duty started at ${nowTime} (${effectiveRoute.name}). Geotagged selfie recorded and 15-minute background telemetry is active.`,
-      [{ text: 'Proceed to Field Duty', onPress: onBack }]
-    );
+    const trackingRes = (newRecord as any)?.trackingResult;
+    if (trackingRes && !trackingRes.success) {
+      Alert.alert(
+        'Duty Started — GPS Tracking Needs Attention ⚠️',
+        `Duty started at ${nowTime} (${effectiveRoute.name}), and your attendance is saved. However, background GPS tracking could not start: ${trackingRes.message}`,
+        [{ text: 'OK', onPress: onBack }]
+      );
+    } else {
+      Alert.alert(
+        'Punch In Successful ✅',
+        `Duty started at ${nowTime} (${effectiveRoute.name}). Geotagged selfie recorded and 15-minute background telemetry is active.`,
+        [{ text: 'Proceed to Field Duty', onPress: onBack }]
+      );
+    }
   };
 
   const handlePunchOut = async () => {
@@ -414,7 +455,8 @@ export const AttendanceScreen: React.FC<AttendanceScreenProps> = ({ onBack, isMa
             await AttendanceService.punchOut();
             setIsPunchedIn(false);
             setSelfieUri(null);
-            Alert.alert('Shift Ended', 'You have punched out successfully.');
+            await refreshTelemetryDiagnostics();
+            Alert.alert('Shift Ended', 'You have punched out and background GPS tracking has stopped.');
           },
         },
       ]
@@ -454,6 +496,38 @@ export const AttendanceScreen: React.FC<AttendanceScreenProps> = ({ onBack, isMa
               <Text style={styles.empInfo}>
                 {user?.name || 'Shakir Ahmad'} ({user?.employeeCode || 'REP-AS-904'})
               </Text>
+              {isPunchedIn ? (
+                <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: '#E2E8F0' }}>
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: telemetryDiag?.trackingState === 'ACTIVE' ? '#15803D' : '#B45309' }}>
+                    {telemetryDiag?.trackingState === 'PERMISSION_MISSING'
+                      ? '⚠ Background permission ("Allow all the time") required'
+                      : telemetryDiag?.trackingState === 'GPS_UNAVAILABLE'
+                      ? '⚠ Location services disabled on device'
+                      : telemetryDiag?.trackingState === 'FAILED'
+                      ? '⚠ Tracking startup failed — tap Retry'
+                      : telemetryDiag?.pendingQueueCount && telemetryDiag.pendingQueueCount > 0
+                      ? `⏳ Upload pending (${telemetryDiag.pendingQueueCount} queued)`
+                      : telemetryDiag?.trackingState === 'ACTIVE'
+                      ? '🟢 GPS tracking active'
+                      : '⏳ Waiting for GPS tracking check'}
+                  </Text>
+                  {(telemetryDiag?.trackingState !== 'ACTIVE' || (telemetryDiag?.pendingQueueCount ?? 0) > 0) && (
+                    <TouchableOpacity
+                      onPress={handleRetryTracking}
+                      disabled={retryingTracking}
+                      style={{ marginTop: 6, alignSelf: 'flex-start', paddingHorizontal: 10, paddingVertical: 5, backgroundColor: '#EFF6FF', borderRadius: 6 }}
+                    >
+                      <Text style={{ fontSize: 11, fontWeight: '700', color: '#2563EB' }}>
+                        {retryingTracking ? 'Retrying...' : 'Retry Tracking & Sync'}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              ) : telemetryDiag?.lastStopReason === 'PUNCH_OUT' ? (
+                <Text style={{ fontSize: 11, color: '#64748B', marginTop: 6 }}>
+                  ⏹ Tracking stopped after punch-out
+                </Text>
+              ) : null}
             </View>
             <Badge
               label={isPunchedIn ? 'DUTY ACTIVE' : 'NOT STARTED'}

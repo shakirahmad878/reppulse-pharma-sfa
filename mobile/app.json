@@ -58,7 +58,10 @@
       [
         "expo-location",
         {
-          "locationAlwaysAndWhenInUsePermission": "Allow RepPulse to log 15-minute periodic location fixes during field duty in Barak Division."
+          "locationAlwaysAndWhenInUsePermission": "Allow RepPulse to log 15-minute periodic location fixes during field duty in Barak Division.",
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
         }
       ],
       [

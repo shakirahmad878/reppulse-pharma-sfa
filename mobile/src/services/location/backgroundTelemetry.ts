@@ -3,7 +3,11 @@ import * as TaskManager from 'expo-task-manager';
 import { StorageService, STORAGE_KEYS } from '../storageService';
 import { SupabaseDbService } from '../supabase/supabaseDbService';
 import { UserProfile, TelemetryLogPoint, AttendanceRecord } from '../../types';
-import { getBusinessDateStr } from '../../utils/dateUtils';
+import { resolveCanonicalEmployeeId } from '../../utils/visitStatusUtils';
+import { LocationPermissionManager, LocationPermissionSnapshot } from './locationPermissionManager';
+import { validateCapturedLocation, TELEMETRY_THRESHOLDS } from './locationValidator';
+import { TelemetryQueue } from './telemetryQueue';
+import { LocationHealthMonitor } from './locationHealthMonitor';
 
 export const REPPULSE_TELEMETRY_TASK_NAME = 'REPPULSE_BACKGROUND_15MIN_LOCATION_TASK';
 export const TELEMETRY_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes = 900 seconds
@@ -13,10 +17,23 @@ type BackgroundLocationTaskData = {
   locations?: Location.LocationObject[];
 };
 
-interface ActiveTelemetrySession {
+export interface ActiveTelemetrySession {
   attendanceId: string;
   employeeId: string;
   startedAt: string;
+}
+
+export interface TrackingStartResult {
+  success: boolean;
+  message: string;
+  code:
+    | 'STARTED'
+    | 'ALREADY_RUNNING'
+    | 'PERMISSION_MISSING'
+    | 'BACKGROUND_PERMISSION_MISSING'
+    | 'GPS_DISABLED'
+    | 'START_FAILED';
+  permissionSnapshot?: LocationPermissionSnapshot;
 }
 
 const isTaskDefinedSafe = (taskName: string): boolean => {
@@ -31,23 +48,11 @@ export function isValidTelemetryLocation(loc: {
   coords?: { latitude?: number; longitude?: number; accuracy?: number | null };
   timestamp?: number;
 }): boolean {
-  const c = loc?.coords;
-  if (!c) return false;
-  const lat = c.latitude;
-  const lng = c.longitude;
-  const acc = c.accuracy;
-
-  if (typeof lat !== 'number' || !Number.isFinite(lat) || lat < -90 || lat > 90) return false;
-  if (typeof lng !== 'number' || !Number.isFinite(lng) || lng < -180 || lng > 180) return false;
-  if (lat === 0 && lng === 0) return false;
-  if (typeof acc !== 'number' || !Number.isFinite(acc) || acc <= 0) return false;
-
-  const ts = loc.timestamp ?? Date.now();
-  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return false;
-  const parsed = new Date(ts);
-  if (Number.isNaN(parsed.getTime())) return false;
-
-  return true;
+  const res = validateCapturedLocation(loc, {
+    maxAccuracyMeters: TELEMETRY_THRESHOLDS.MAX_ACCEPTABLE_ACCURACY_METERS,
+    rejectStale: false,
+  });
+  return res.valid;
 }
 
 function fnv1a32(str: string, seed: number): number {
@@ -79,26 +84,44 @@ export function buildDeterministicTelemetryUuid(
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${v}-${variant}-${hex.slice(20, 32)}`;
 }
 
-async function resolveActiveWorkSession(employeeId: string): Promise<ActiveTelemetrySession | null> {
+/**
+ * Resolves the active PUNCHED_IN work session without breaking on midnight transitions
+ * and without ever attaching new telemetry to a PUNCHED_OUT / closed attendance record.
+ */
+export async function resolveActiveWorkSession(employeeId: string): Promise<ActiveTelemetrySession | null> {
+  const canonicalEmp = resolveCanonicalEmployeeId(employeeId);
+  const records = await StorageService.getItem<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE_LOCAL, []);
+
+  // Sort most recent punch-in first
+  const matchingEmpRecords = records
+    .filter((r) => resolveCanonicalEmployeeId(r.employeeId) === canonicalEmp)
+    .sort((a, b) => String(b.punchInTimestamp || '').localeCompare(String(a.punchInTimestamp || '')));
+
+  const activeLocal = matchingEmpRecords.find((r) => r.status === 'PUNCHED_IN' && !r.punchOutTimestamp);
+
   const stored = await StorageService.getItem<ActiveTelemetrySession | null>(
     ACTIVE_TELEMETRY_SESSION_KEY,
     null
   );
-  if (stored && stored.attendanceId && stored.employeeId === employeeId) {
-    return stored;
+
+  if (stored && stored.attendanceId && resolveCanonicalEmployeeId(stored.employeeId) === canonicalEmp) {
+    // Verify the stored session wasn't explicitly closed in local attendance
+    const matchingRecord = matchingEmpRecords.find((r) => r.id === stored.attendanceId);
+    if (matchingRecord && (matchingRecord.status === 'PUNCHED_OUT' || matchingRecord.punchOutTimestamp)) {
+      await StorageService.setItem(ACTIVE_TELEMETRY_SESSION_KEY, null);
+    } else if (!activeLocal || activeLocal.id === stored.attendanceId) {
+      return stored;
+    }
   }
 
-  const today = getBusinessDateStr();
-  const records = await StorageService.getItem<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE_LOCAL, []);
-  const active = records.find(
-    (r) => r.date === today && r.employeeId === employeeId && r.status === 'PUNCHED_IN'
-  );
-  if (!active) return null;
+  if (!activeLocal) {
+    return null;
+  }
 
   const session: ActiveTelemetrySession = {
-    attendanceId: active.id,
-    employeeId,
-    startedAt: active.punchInTimestamp,
+    attendanceId: activeLocal.id,
+    employeeId: canonicalEmp || employeeId,
+    startedAt: activeLocal.punchInTimestamp,
   };
   await StorageService.setItem(ACTIVE_TELEMETRY_SESSION_KEY, session);
   return session;
@@ -132,40 +155,43 @@ if (!isTaskDefinedSafe(REPPULSE_TELEMETRY_TASK_NAME)) {
         );
         const authenticatedEmpId = session?.id || session?.employeeCode;
         if (!authenticatedEmpId) {
-          await BackgroundTelemetryManager.stopTracking();
+          await BackgroundTelemetryManager.stopTracking('UNAUTHENTICATED_TASK_WAKEUP');
           return;
         }
 
         const workSession = await resolveActiveWorkSession(authenticatedEmpId);
         if (!workSession) {
-          // Work session ended or invalid: stop tracking cleanly
-          await BackgroundTelemetryManager.stopTracking();
+          await BackgroundTelemetryManager.stopTracking('NO_ACTIVE_WORK_SESSION');
           return;
         }
 
-        const queue = await StorageService.getItem<TelemetryLogPoint[]>(
-          STORAGE_KEYS.TELEMETRY_QUEUE,
-          []
-        );
+        const sessionStartMs = workSession.startedAt ? new Date(workSession.startedAt).getTime() : 0;
+        let lastCapturedIso: string | undefined;
 
         for (const loc of locations) {
           try {
-            if (!isValidTelemetryLocation(loc)) {
-              console.warn('[BackgroundTelemetry] Rejected invalid GPS fix');
+            const validation = validateCapturedLocation(loc, {
+              maxAccuracyMeters: TELEMETRY_THRESHOLDS.MAX_ACCEPTABLE_ACCURACY_METERS,
+              // Allow up to 60 min batching for Android Doze deferred deliveries,
+              // but reject ancient cached fixes predating the shift start by > 5 min.
+              maxAgeMs: 60 * 60 * 1000,
+              rejectStale: true,
+            });
+            if (!validation.valid || !validation.capturedAtIso) {
+              console.warn('[BackgroundTelemetry] Rejected fix:', validation.reason);
+              continue;
+            }
+            const fixMs = new Date(validation.capturedAtIso).getTime();
+            if (sessionStartMs > 0 && fixMs + 5 * 60 * 1000 < sessionStartMs) {
+              console.warn('[BackgroundTelemetry] Rejected pre-shift cached fix');
               continue;
             }
 
-            const timestampIso = new Date(loc.timestamp || Date.now()).toISOString();
             const deterministicId = buildDeterministicTelemetryUuid(
               authenticatedEmpId,
               workSession.attendanceId,
-              timestampIso
+              validation.capturedAtIso
             );
-
-            // Idempotent local deduplication
-            if (queue.some((q) => q.id === deterministicId)) {
-              continue;
-            }
 
             const point: TelemetryLogPoint = {
               id: deterministicId,
@@ -177,35 +203,26 @@ if (!isTaskDefinedSafe(REPPULSE_TELEMETRY_TASK_NAME)) {
               speedKmh: Math.max(0, (loc.coords.speed || 0) * 3.6),
               batteryPercentage: 90,
               isMockLocation: Boolean(loc.mocked),
-              capturedAt: timestampIso,
+              capturedAt: validation.capturedAtIso,
               attempts: 0,
               syncStatus: 'PENDING',
             };
 
-            queue.push(point);
-            if (queue.length > 250) {
-              // Drop oldest already-synced points first
-              const syncedIdx = queue.findIndex((q) => q.syncStatus === 'SYNCED');
-              if (syncedIdx >= 0) queue.splice(syncedIdx, 1);
-              else queue.shift();
-            }
+            await TelemetryQueue.enqueuePoint(point);
+            lastCapturedIso = validation.capturedAtIso;
           } catch (locationError) {
             console.error('[BackgroundTelemetry] Failed processing location:', locationError);
           }
         }
 
-        await StorageService.setItem(STORAGE_KEYS.TELEMETRY_QUEUE, queue);
+        if (lastCapturedIso) {
+          await LocationHealthMonitor.updateDiagnostics({ lastCapturedAt: lastCapturedIso });
+        }
+
         await BackgroundTelemetryManager.flushTelemetryQueue();
 
         if (SupabaseDbService.isConnected()) {
-          try {
-            const pendingReqs = await SupabaseDbService.getPendingLocationRequests(authenticatedEmpId);
-            for (const req of pendingReqs) {
-              if (req.id) {
-                await SupabaseDbService.respondToLocationRequest(req.id);
-              }
-            }
-          } catch {}
+          await BackgroundTelemetryManager.processPendingLocationRequest().catch(() => {});
         }
       } catch (taskError) {
         console.error('[BackgroundTelemetry] Fatal task handler error:', taskError);
@@ -217,10 +234,27 @@ if (!isTaskDefinedSafe(REPPULSE_TELEMETRY_TASK_NAME)) {
 export class BackgroundTelemetryManager {
   private static isProcessingOnDemand = false;
   private static isFlushingQueue = false;
+  private static runtimeStartedInProcess = false;
+
+  public static isRuntimeStartedInProcess(): boolean {
+    return this.runtimeStartedInProcess;
+  }
 
   public static async isRegistered(): Promise<boolean> {
     try {
       return await TaskManager.isTaskRegisteredAsync(REPPULSE_TELEMETRY_TASK_NAME);
+    } catch {
+      return false;
+    }
+  }
+
+  public static async hasStartedNativeUpdates(): Promise<boolean> {
+    try {
+      const fn = (Location as any).hasStartedLocationUpdatesAsync;
+      if (typeof fn !== 'function') {
+        return this.runtimeStartedInProcess;
+      }
+      return Boolean(await fn(REPPULSE_TELEMETRY_TASK_NAME));
     } catch {
       return false;
     }
@@ -237,14 +271,13 @@ export class BackgroundTelemetryManager {
     let pending = 0;
 
     try {
-      const queue = await StorageService.getItem<TelemetryLogPoint[]>(
-        STORAGE_KEYS.TELEMETRY_QUEUE,
-        []
-      );
+      const queue = await TelemetryQueue.getAll();
       if (queue.length === 0) return { synced: 0, failed: 0, pending: 0 };
 
       let changed = false;
       const nowMs = Date.now();
+      let latestUploadedAt: string | undefined;
+      let lastErrorMsg: string | undefined;
 
       for (const point of queue) {
         if (point.syncStatus === 'SYNCED' || point.syncStatus === 'FAILED') {
@@ -283,9 +316,11 @@ export class BackgroundTelemetryManager {
           delete point.lastError;
           synced++;
           changed = true;
+          latestUploadedAt = new Date().toISOString();
         } else {
           point.attempts = (point.attempts || 0) + 1;
           point.lastError = res.error || 'Telemetry sync failed';
+          lastErrorMsg = point.lastError;
           if (!res.retryable) {
             point.syncStatus = 'FAILED';
             failed++;
@@ -300,40 +335,67 @@ export class BackgroundTelemetryManager {
       }
 
       if (changed) {
-        await StorageService.setItem(STORAGE_KEYS.TELEMETRY_QUEUE, queue);
+        await TelemetryQueue.saveAll(queue);
       }
+
+      await LocationHealthMonitor.updateDiagnostics({
+        pendingQueueCount: pending,
+        ...(latestUploadedAt ? { lastUploadedAt: latestUploadedAt, lastUploadError: undefined } : {}),
+        ...(lastErrorMsg ? { lastUploadError: lastErrorMsg } : {}),
+      });
+
       return { synced, failed, pending };
     } finally {
       this.isFlushingQueue = false;
     }
   }
 
-  public static async startTracking(attendanceId?: string): Promise<{ success: boolean; message: string }> {
+  public static async startTracking(
+    attendanceId?: string,
+    options?: { forceRestartIfRegistered?: boolean; sourceTrigger?: string }
+  ): Promise<TrackingStartResult> {
     try {
-      const existingFg = await (Location as any).getForegroundPermissionsAsync?.();
-      let fgGranted = existingFg?.status === 'granted';
-      if (!fgGranted) {
-        const { status: fg } = await Location.requestForegroundPermissionsAsync();
-        fgGranted = fg === 'granted';
-      }
-      if (!fgGranted) {
+      const permSnapshot = await LocationPermissionManager.requestTrackingPermissions({
+        requestNotifications: true,
+      });
+
+      if (!permSnapshot.foregroundGranted) {
+        await LocationHealthMonitor.updateDiagnostics({
+          trackingState: 'PERMISSION_MISSING',
+          lastStartResult: 'Foreground location permission denied',
+        });
         return {
           success: false,
+          code: 'PERMISSION_MISSING',
           message: 'Foreground location permission required for field tracking.',
+          permissionSnapshot: permSnapshot,
         };
       }
 
-      const existingBg = await (Location as any).getBackgroundPermissionsAsync?.();
-      let bgGranted = existingBg?.status === 'granted';
-      if (!bgGranted) {
-        const { status: bg } = await Location.requestBackgroundPermissionsAsync();
-        bgGranted = bg === 'granted';
-      }
-      if (!bgGranted) {
+      if (!permSnapshot.backgroundGranted) {
+        await LocationHealthMonitor.updateDiagnostics({
+          trackingState: 'PERMISSION_MISSING',
+          lastStartResult: 'Background location permission ("Allow all the time") missing',
+        });
         return {
           success: false,
+          code: 'BACKGROUND_PERMISSION_MISSING',
           message:
-            'Background location permission ("Allow all the time") is required for 15-minute field telemetry. Please enable it in App Settings if battery optimization restricts background tracking.',
+            'Background location permission ("Allow all the time") is required for 15-minute field telemetry. Please enable it in App Settings.',
+          permissionSnapshot: permSnapshot,
+        };
+      }
+
+      if (!permSnapshot.locationServicesEnabled) {
+        await LocationHealthMonitor.updateDiagnostics({
+          trackingState: 'GPS_UNAVAILABLE',
+          lastStartResult: 'Device Location Services disabled',
+        });
+        return {
+          success: false,
+          code: 'GPS_DISABLED',
+          message: 'Device GPS / Location Services are turned off. Turn on Location to start tracking.',
+          permissionSnapshot: permSnapshot,
         };
       }
 
@@ -351,50 +413,81 @@ export class BackgroundTelemetryManager {
       }
 
       const registered = await this.isRegistered();
-      if (registered) {
-        console.log('[BackgroundTelemetry] Task already registered');
-      } else {
-        await Location.startLocationUpdatesAsync(REPPULSE_TELEMETRY_TASK_NAME, {
-          accuracy: Location.Accuracy.Balanced,
-          timeInterval: TELEMETRY_INTERVAL_MS,
-          deferredUpdatesInterval: TELEMETRY_INTERVAL_MS,
-          distanceInterval: 0, // Allow 15-minute updates even when stationary at clinic
-          pausesUpdatesAutomatically: false,
-          showsBackgroundLocationIndicator: true,
-          foregroundService: {
-            notificationTitle: 'RepPulse Field Duty Active',
-            notificationBody: 'RepPulse is tracking your work location',
-            notificationColor: '#0D9488',
-          },
-        });
-        console.log('[BackgroundTelemetry] 15-minute background task registered');
+      const nativeStarted = registered ? await this.hasStartedNativeUpdates() : false;
+      if (registered && nativeStarted && this.runtimeStartedInProcess && !options?.forceRestartIfRegistered) {
+        console.log('[BackgroundTelemetry] Healthy native & runtime task already running');
+        await this.processPendingLocationRequest().catch(() => {});
+        return {
+          success: true,
+          code: 'ALREADY_RUNNING',
+          message: '15-Minute Background Telemetry is active.',
+          permissionSnapshot: permSnapshot,
+        };
       }
 
-      // Check once for any explicit pending manager location request
-      await this.processPendingLocationRequest();
+      // Start or safely re-bind the Android foreground service (even if TaskManager had stale registration)
+      await Location.startLocationUpdatesAsync(REPPULSE_TELEMETRY_TASK_NAME, {
+        accuracy: Location.Accuracy.Balanced,
+        timeInterval: TELEMETRY_INTERVAL_MS,
+        deferredUpdatesInterval: TELEMETRY_INTERVAL_MS,
+        distanceInterval: 0,
+        pausesUpdatesAutomatically: false,
+        showsBackgroundLocationIndicator: true,
+        foregroundService: {
+          notificationTitle: 'RepPulse Field Duty Active',
+          notificationBody: 'RepPulse is tracking your work location',
+          notificationColor: '#0D9488',
+        },
+      });
+      this.runtimeStartedInProcess = true;
+      console.log(
+        `[BackgroundTelemetry] Foreground location service ${registered ? 'reconciled/restarted' : 'started'} (${options?.sourceTrigger || 'PUNCH_IN'})`
+      );
+
+      await LocationHealthMonitor.updateDiagnostics({
+        trackingState: 'ACTIVE',
+        lastStartResult: registered ? 'Reconciled and restarted foreground service' : 'Started foreground service',
+        activeAttendanceId: attendanceId || null,
+      });
+
+      await this.processPendingLocationRequest().catch(() => {});
 
       return {
         success: true,
+        code: 'STARTED',
         message: '15-Minute Background Telemetry successfully activated.',
+        permissionSnapshot: permSnapshot,
       };
     } catch (err: any) {
+      this.runtimeStartedInProcess = false;
       console.error('[BackgroundTelemetry] Failed to start tracking:', err);
+      await LocationHealthMonitor.updateDiagnostics({
+        trackingState: 'FAILED',
+        lastStartResult: err?.message || 'Failed to start background telemetry.',
+      });
       return {
         success: false,
+        code: 'START_FAILED',
         message: err?.message || 'Failed to start background telemetry.',
       };
     }
   }
 
-  public static async stopTracking(): Promise<void> {
+  public static async stopTracking(reason: string = 'PUNCH_OUT'): Promise<void> {
     try {
+      this.runtimeStartedInProcess = false;
       await this.flushTelemetryQueue().catch(() => {});
       await StorageService.setItem(ACTIVE_TELEMETRY_SESSION_KEY, null);
       const registered = await this.isRegistered();
       if (registered) {
         await Location.stopLocationUpdatesAsync(REPPULSE_TELEMETRY_TASK_NAME);
       }
-      console.log('[BackgroundTelemetry] Task stopped');
+      await LocationHealthMonitor.updateDiagnostics({
+        trackingState: 'STOPPED',
+        lastStopReason: reason,
+        activeAttendanceId: null,
+      });
+      console.log('[BackgroundTelemetry] Task stopped:', reason);
     } catch (err) {
       console.warn('[BackgroundTelemetry] Failed to stop tracking:', err);
     }
@@ -420,19 +513,24 @@ export class BackgroundTelemetryManager {
         accuracy: Location.Accuracy.High,
       }).catch(() => null);
 
-      if (!freshLoc || !isValidTelemetryLocation(freshLoc)) {
+      const validation = validateCapturedLocation(freshLoc, {
+        maxAgeMs: TELEMETRY_THRESHOLDS.MAX_FRESH_FIX_AGE_MS,
+        maxAccuracyMeters: TELEMETRY_THRESHOLDS.MAX_ACCEPTABLE_ACCURACY_METERS,
+        rejectStale: true,
+      });
+
+      if (!freshLoc || !validation.valid || !validation.capturedAtIso) {
         return;
       }
 
       const workSession = await resolveActiveWorkSession(empId);
-      const timestampIso = new Date(freshLoc.timestamp || Date.now()).toISOString();
       const deterministicId = buildDeterministicTelemetryUuid(
         empId,
         workSession?.attendanceId || 'on_demand',
-        timestampIso
+        validation.capturedAtIso
       );
 
-      await SupabaseDbService.recordLocationTelemetryWithResult({
+      const uploadRes = await SupabaseDbService.recordLocationTelemetryWithResult({
         id: deterministicId,
         employee_id: empId,
         user_id: session.id,
@@ -447,12 +545,14 @@ export class BackgroundTelemetryManager {
         battery_percentage: 90,
         provider: freshLoc.mocked ? 'mock' : 'fused',
         source: 'MANAGER_REQUEST',
-        recorded_at: timestampIso,
+        recorded_at: validation.capturedAtIso,
       });
 
-      for (const req of pending) {
-        if (req.id) {
-          await SupabaseDbService.respondToLocationRequest(req.id);
+      if (uploadRes.ok) {
+        for (const req of pending) {
+          if (req.id) {
+            await SupabaseDbService.respondToLocationRequest(req.id, deterministicId);
+          }
         }
       }
     } catch (err) {

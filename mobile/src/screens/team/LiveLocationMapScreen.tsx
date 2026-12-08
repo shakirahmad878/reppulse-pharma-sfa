@@ -27,6 +27,7 @@ import {
   determineLocationFreshness,
   LocationFreshness,
 } from '../../utils/geoUtils';
+import { getBusinessTimeStr } from '../../utils/dateUtils';
 
 interface LiveLocationMapScreenProps {
   employee?: UserProfile | null;
@@ -68,6 +69,7 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
     bearing: number | null;
     battery: number | null;
     lastRecordedAt: string | null;
+    lastReceivedAt: string | null;
     timeAgoText: string;
     isMock: boolean;
   } | null>(null);
@@ -117,7 +119,8 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
       const bearing = tel?.bearing_degrees ? Number(tel.bearing_degrees) : null;
       const isMock = Boolean((tel as any)?.is_mock_location || tel?.provider === 'mock');
 
-      const freshness = determineLocationFreshness(statusRes.lastRecordedAt);
+      const freshness = determineLocationFreshness(statusRes.lastRecordedAt, statusRes.accuracyMeters);
+      const lastRecAt = (statusRes.latestTelemetry as any)?.received_at || statusRes.attendanceRecord?.created_at || null;
 
       setSingleTelemetry({
         shiftStatus: statusRes.shiftStatus,
@@ -129,6 +132,7 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
         bearing: bearing,
         battery: statusRes.batteryPercentage,
         lastRecordedAt: statusRes.lastRecordedAt,
+        lastReceivedAt: lastRecAt,
         timeAgoText: freshness.timeAgoText,
         isMock: isMock,
       });
@@ -265,7 +269,7 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
         return (
           <View style={[styles.badgeBase, styles.badgeStale]}>
             <Ionicons name="cloud-offline" size={11} color="#64748B" />
-            <Text style={styles.badgeTextStale}>LAST KNOWN {timeAgo ? `(${timeAgo})` : ''}</Text>
+            <Text style={styles.badgeTextStale}>STALE {timeAgo ? `— Last location ${timeAgo}` : ''}</Text>
           </View>
         );
       default:
@@ -507,11 +511,20 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
                       </Text>
                     </View>
 
-                    {/* Last Updated */}
+                    {/* Last Captured & Uploaded */}
                     <View style={styles.gridMetricItem}>
                       <Ionicons name="time-outline" size={15} color="#EA580C" />
-                      <Text style={styles.gridMetricLabel}>Last Recorded</Text>
-                      <Text style={styles.gridMetricValue}>{item.timeAgoText}</Text>
+                      <Text style={styles.gridMetricLabel}>Captured / Uploaded</Text>
+                      <Text style={styles.gridMetricValue}>
+                        {item.lastRecordedAt
+                          ? `${getBusinessTimeStr(new Date(item.lastRecordedAt))} (${item.timeAgoText})`
+                          : item.timeAgoText}
+                      </Text>
+                      {item.lastReceivedAt ? (
+                        <Text style={{ fontSize: 10, color: '#64748B' }}>
+                          Up: {getBusinessTimeStr(new Date(item.lastReceivedAt))}
+                        </Text>
+                      ) : null}
                     </View>
                   </View>
 
@@ -618,8 +631,11 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
                       </Text>
                       <Text style={styles.floatingAccuracy}>
                         Accuracy: &plusmn;{singleTelemetry?.accuracy ? Math.round(singleTelemetry.accuracy) : 6}m
-                        {singleTelemetry?.accuracy && singleTelemetry.accuracy <= 15
-                          ? ' (High Precision Lock)'
+                        {singleTelemetry?.lastRecordedAt
+                          ? ` • Captured ${getBusinessTimeStr(new Date(singleTelemetry.lastRecordedAt))} IST`
+                          : ''}
+                        {singleTelemetry?.lastReceivedAt
+                          ? ` • Uploaded ${getBusinessTimeStr(new Date(singleTelemetry.lastReceivedAt))} IST`
                           : ''}
                       </Text>
                     </View>

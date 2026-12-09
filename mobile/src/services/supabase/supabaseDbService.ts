@@ -68,6 +68,25 @@ export interface DoctorDeletionRequest {
   reviewComment?: string;
 }
 
+export interface LeaveApplicationRecord {
+  id: string;
+  employee_id: string;
+  employee_code: string;
+  employee_name?: string | null;
+  leave_category: 'CL' | 'SL' | 'EL';
+  leave_type_label: string;
+  start_date: string;
+  end_date: string;
+  total_days: number;
+  reason: string;
+  status: 'PENDING' | 'APPROVED' | 'REJECTED' | 'CANCELLED';
+  submitted_at: string;
+  reviewed_by_employee_id?: string | null;
+  reviewed_by_name?: string | null;
+  reviewed_at?: string | null;
+  review_remarks?: string | null;
+}
+
 export class SupabaseDbService {
   public static lastDoctorsFetchStatus = 'Not fetched yet';
 
@@ -2916,5 +2935,207 @@ export class SupabaseDbService {
       console.warn('[Supabase] fetchLeaveBalances error:', err);
     }
     return null;
+  }
+
+  public static async fetchLeaveApplications(employeeIdOrCode?: string): Promise<{
+    ok: boolean;
+    data: LeaveApplicationRecord[];
+    tableMissing?: boolean;
+    error?: string;
+  }> {
+    if (!this.isConnected()) {
+      return { ok: false, data: [], error: 'Offline: unable to reach Supabase.' };
+    }
+    try {
+      let url = `${SUPABASE_CONFIG.url}/rest/v1/leave_applications?order=submitted_at.desc&limit=100`;
+      if (employeeIdOrCode && employeeIdOrCode !== 'ALL') {
+        const canonical = resolveCanonicalEmployeeId(employeeIdOrCode);
+        const codeClean = canonical.startsWith('usr-') ? canonical.replace('usr-', '').toUpperCase() : canonical;
+        url += `&or=(employee_id.eq.${encodeURIComponent(canonical)},employee_code.eq.${encodeURIComponent(codeClean)})`;
+      }
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: await this.getHeaders(),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const tableMissing =
+          res.status === 404 ||
+          errText.includes('PGRST205') ||
+          errText.includes('42P01') ||
+          errText.toLowerCase().includes('does not exist');
+        return {
+          ok: false,
+          data: [],
+          tableMissing,
+          error: tableMissing
+            ? 'The leave_applications table is not yet provisioned in Supabase.'
+            : `Server error (${res.status}): ${errText || 'Failed to load leave applications.'}`,
+        };
+      }
+      const rows = await res.json();
+      return { ok: true, data: Array.isArray(rows) ? rows : [] };
+    } catch (err: any) {
+      return {
+        ok: false,
+        data: [],
+        error: err?.message || 'Network error while fetching leave applications.',
+      };
+    }
+  }
+
+  public static async submitLeaveApplication(input: {
+    leaveCategory: 'CL' | 'SL' | 'EL';
+    leaveTypeLabel: string;
+    startDate: string;
+    endDate: string;
+    totalDays: number;
+    reason: string;
+  }): Promise<{
+    ok: boolean;
+    data?: LeaveApplicationRecord;
+    tableMissing?: boolean;
+    duplicate?: boolean;
+    error?: string;
+  }> {
+    if (!this.isConnected()) {
+      return { ok: false, error: 'No internet connection. Leave applications require live server confirmation.' };
+    }
+    const currentUser = AuthService.getCurrentUser();
+    const canonicalEmpId = resolveCanonicalEmployeeId(currentUser);
+    const empCode = (currentUser?.employeeCode || '').trim().toUpperCase();
+    if (!currentUser || !canonicalEmpId || !empCode) {
+      return { ok: false, error: 'Authenticated employee session required.' };
+    }
+
+    const id =
+      typeof (globalThis as any)?.crypto?.randomUUID === 'function'
+        ? (globalThis as any).crypto.randomUUID()
+        : `leave_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`;
+
+    const payload = {
+      id,
+      employee_id: canonicalEmpId,
+      employee_code: empCode,
+      employee_name: currentUser.name || empCode,
+      leave_category: input.leaveCategory,
+      leave_type_label: input.leaveTypeLabel,
+      start_date: input.startDate,
+      end_date: input.endDate,
+      total_days: input.totalDays,
+      reason: input.reason.trim(),
+      status: 'PENDING',
+    };
+
+    try {
+      const res = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/leave_applications`, {
+        method: 'POST',
+        headers: await this.getHeaders(),
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        const tableMissing =
+          res.status === 404 ||
+          errText.includes('PGRST205') ||
+          errText.includes('42P01') ||
+          errText.toLowerCase().includes('does not exist');
+        const duplicate = res.status === 409 || errText.includes('23505');
+        return {
+          ok: false,
+          tableMissing,
+          duplicate,
+          error: tableMissing
+            ? 'The leave_applications backend table is not yet provisioned in Supabase. Please deploy migration 20261210_leave_applications.sql.'
+            : duplicate
+            ? 'A matching pending or approved leave application already exists for these dates.'
+            : res.status === 403
+            ? 'Permission denied by server security policy (RLS).'
+            : `Submission failed (HTTP ${res.status}): ${errText || 'Server rejected the request.'}`,
+        };
+      }
+      const created = await res.json();
+      const record = Array.isArray(created) ? created[0] : created;
+      return { ok: true, data: record };
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: err?.message || 'Network error while submitting leave application.',
+      };
+    }
+  }
+
+  public static async reviewLeaveApplication(
+    applicationId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reviewRemarks?: string
+  ): Promise<{ ok: boolean; data?: LeaveApplicationRecord; error?: string }> {
+    if (!this.isConnected()) {
+      return { ok: false, error: 'Offline: cannot review leave application.' };
+    }
+    const reviewer = AuthService.getCurrentUser();
+    if (!reviewer || !DivisionService.isManager(reviewer)) {
+      return { ok: false, error: 'Only authorized HR/Admin/Management roles can review leave applications.' };
+    }
+    const reviewerId = resolveCanonicalEmployeeId(reviewer);
+    try {
+      const res = await fetch(
+        `${SUPABASE_CONFIG.url}/rest/v1/leave_applications?id=eq.${encodeURIComponent(applicationId)}`,
+        {
+          method: 'PATCH',
+          headers: await this.getHeaders(),
+          body: JSON.stringify({
+            status: decision,
+            reviewed_by_employee_id: reviewerId,
+            reviewed_by_name: reviewer.name || reviewer.employeeCode,
+            reviewed_at: new Date().toISOString(),
+            review_remarks: (reviewRemarks || '').trim() || null,
+          }),
+        }
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          error:
+            res.status === 403
+              ? 'Permission denied: self-approval or unauthorized review is blocked by RLS.'
+              : `Review failed (HTTP ${res.status}): ${errText}`,
+        };
+      }
+      const updated = await res.json();
+      const record = Array.isArray(updated) ? updated[0] : updated;
+      if (!record) {
+        return { ok: false, error: 'Application not found or you are not authorized to review it.' };
+      }
+      return { ok: true, data: record };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while reviewing leave application.' };
+    }
+  }
+
+  public static async cancelLeaveApplication(
+    applicationId: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (!this.isConnected()) {
+      return { ok: false, error: 'Offline: cannot cancel leave application.' };
+    }
+    try {
+      const res = await fetch(
+        `${SUPABASE_CONFIG.url}/rest/v1/leave_applications?id=eq.${encodeURIComponent(applicationId)}`,
+        {
+          method: 'PATCH',
+          headers: await this.getHeaders(),
+          body: JSON.stringify({ status: 'CANCELLED' }),
+        }
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return { ok: false, error: `Cancel failed (HTTP ${res.status}): ${errText}` };
+      }
+      return { ok: true };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error while cancelling application.' };
+    }
   }
 }

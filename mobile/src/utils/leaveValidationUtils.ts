@@ -29,12 +29,48 @@ export function getCalendarDaysGrid(year: number, monthIndex0: number): {
   return result;
 }
 
+export type LeaveCategoryCode = 'CL' | 'SL' | 'EL';
+
+export function mapLeaveCategoryCode(leaveTypeLabel?: string | null): LeaveCategoryCode {
+  const upper = String(leaveTypeLabel || '').toUpperCase();
+  if (upper.includes('SL') || upper.includes('SICK')) return 'SL';
+  if (upper.includes('EL') || upper.includes('EARN')) return 'EL';
+  return 'CL';
+}
+
+export function calculateLeaveDays(startDate?: string | null, endDate?: string | null): number {
+  if (!isValidIsoDateStr(startDate) || !isValidIsoDateStr(endDate)) return 0;
+  const [sy, sm, sd] = startDate!.split('-').map(Number);
+  const [ey, em, ed] = endDate!.split('-').map(Number);
+  const startMs = Date.UTC(sy, sm - 1, sd);
+  const endMs = Date.UTC(ey, em - 1, ed);
+  if (endMs < startMs) return 0;
+  return Math.floor((endMs - startMs) / 86_400_000) + 1;
+}
+
+export function hasOverlappingActiveLeave(
+  existingApps: { start_date?: string; end_date?: string; status?: string }[],
+  startDate: string,
+  endDate: string
+): boolean {
+  if (!isValidIsoDateStr(startDate) || !isValidIsoDateStr(endDate) || endDate < startDate) return false;
+  return existingApps.some((app) => {
+    const st = String(app?.status || '').toUpperCase();
+    if (st !== 'PENDING' && st !== 'APPROVED') return false;
+    const s = String(app.start_date || '').slice(0, 10);
+    const e = String(app.end_date || '').slice(0, 10);
+    if (!s || !e) return false;
+    return !(endDate < s || startDate > e);
+  });
+}
+
 export interface LeaveValidationResult {
   valid: boolean;
   startDateError?: string;
   endDateError?: string;
   reasonError?: string;
   trimmedReason: string;
+  totalDays: number;
 }
 
 export function validateLeaveApplication(input: {
@@ -63,11 +99,14 @@ export function validateLeaveApplication(input: {
     reasonError = 'Please enter a valid reason for leave (cannot be empty).';
   }
 
+  const totalDays = !startDateError && !endDateError ? calculateLeaveDays(start, end) : 0;
+
   return {
     valid: !startDateError && !endDateError && !reasonError,
     startDateError,
     endDateError,
     reasonError,
     trimmedReason,
+    totalDays,
   };
 }

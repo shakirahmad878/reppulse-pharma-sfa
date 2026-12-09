@@ -62,6 +62,9 @@ import {
   formatReadableDate,
   getCalendarDaysGrid,
   validateLeaveApplication,
+  mapLeaveCategoryCode,
+  calculateLeaveDays,
+  hasOverlappingActiveLeave,
 } from '../../utils/leaveValidationUtils';
 import {
   buildTerritoryCoverageReport,
@@ -1715,15 +1718,20 @@ export const ExpensesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => 
    ========================================================================================= */
 export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const currentUser = AuthService.getCurrentUser();
+  const isManager = DivisionService.isManager(currentUser);
   const [applyModalVisible, setApplyModalVisible] = useState(false);
   const [recentModalVisible, setRecentModalVisible] = useState(false);
   const [leaveBalances, setLeaveBalances] = useState<any[]>([]);
   const [loadingBalances, setLoadingBalances] = useState(true);
+  const [leaveApplications, setLeaveApplications] = useState<any[]>([]);
+  const [loadingApplications, setLoadingApplications] = useState(true);
+  const [appsError, setAppsError] = useState<string | null>(null);
   const [leaveType, setLeaveType] = useState('Casual Leave(CL)');
   const [leaveReason, setLeaveReason] = useState('');
   const [startDate, setStartDate] = useState<string>(getBusinessDateStr());
   const [endDate, setEndDate] = useState<string>(getBusinessDateStr());
   const [submittingLeave, setSubmittingLeave] = useState(false);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<{
     startDateError?: string;
     endDateError?: string;
@@ -1741,24 +1749,35 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     'July', 'August', 'September', 'October', 'November', 'December',
   ];
 
-  useEffect(() => {
-    let mounted = true;
-    const loadBalances = async () => {
-      setLoadingBalances(true);
-      try {
-        const empCode = currentUser?.employeeCode || currentUser?.id || '';
-        const live = empCode ? await SupabaseDbService.fetchLeaveBalances(empCode) : null;
-        if (mounted) {
-          setLeaveBalances(Array.isArray(live) ? live : []);
-        }
-      } catch {
-        if (mounted) setLeaveBalances([]);
-      } finally {
-        if (mounted) setLoadingBalances(false);
+  const loadLeaveData = async () => {
+    setLoadingBalances(true);
+    setLoadingApplications(true);
+    setAppsError(null);
+    try {
+      const empCode = currentUser?.employeeCode || currentUser?.id || '';
+      const [live, appsRes] = await Promise.all([
+        empCode ? SupabaseDbService.fetchLeaveBalances(empCode) : Promise.resolve(null),
+        SupabaseDbService.fetchLeaveApplications(isManager ? 'ALL' : empCode),
+      ]);
+      setLeaveBalances(Array.isArray(live) ? live : []);
+      if (appsRes.ok) {
+        setLeaveApplications(appsRes.data);
+      } else {
+        setLeaveApplications([]);
+        setAppsError(appsRes.error || 'Unable to load leave applications.');
       }
-    };
-    loadBalances();
-    return () => { mounted = false; };
+    } catch {
+      setLeaveBalances([]);
+      setLeaveApplications([]);
+      setAppsError('Unable to load leave data from server.');
+    } finally {
+      setLoadingBalances(false);
+      setLoadingApplications(false);
+    }
+  };
+
+  useEffect(() => {
+    loadLeaveData();
   }, []);
 
   const openDatePicker = (target: 'START' | 'END') => {
@@ -1796,7 +1815,7 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     setPickerYear(nextYear);
   };
 
-  const handleSubmitLeave = () => {
+  const handleSubmitLeave = async () => {
     if (submittingLeave) return;
     const check = validateLeaveApplication({
       startDate,
@@ -1812,14 +1831,68 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       return;
     }
 
+    const canonicalSelfId = resolveCanonicalEmployeeId(currentUser);
+    const ownApps = leaveApplications.filter(
+      (a) => resolveCanonicalEmployeeId(a.employee_id || a.employee_code) === canonicalSelfId
+    );
+    if (hasOverlappingActiveLeave(ownApps, startDate, endDate)) {
+      setValidationErrors({
+        endDateError: 'You already have a pending or approved leave overlapping these dates.',
+      });
+      return;
+    }
+
     setSubmittingLeave(true);
     setValidationErrors({});
-    // No leave_applications table exists in Supabase yet; never falsely claim server submission.
-    Alert.alert(
-      'Server Persistence Unavailable',
-      `Your ${leaveType} request (${formatReadableDate(startDate)} to ${formatReadableDate(endDate)}) passed validation, but the leave_applications backend table is not yet provisioned in Supabase. Please contact HR/Admin to enable server submission.`,
-      [{ text: 'OK', onPress: () => setSubmittingLeave(false) }]
-    );
+    try {
+      const res = await SupabaseDbService.submitLeaveApplication({
+        leaveCategory: mapLeaveCategoryCode(leaveType),
+        leaveTypeLabel: leaveType,
+        startDate,
+        endDate,
+        totalDays: check.totalDays,
+        reason: check.trimmedReason,
+      });
+
+      if (res.ok && res.data) {
+        setApplyModalVisible(false);
+        setLeaveReason('');
+        await loadLeaveData();
+        Alert.alert(
+          'Leave Application Submitted ✅',
+          `Your ${leaveType} request (${formatReadableDate(startDate)} to ${formatReadableDate(endDate)}, ${check.totalDays} day(s)) has been submitted and is PENDING approval.`
+        );
+      } else {
+        // Preserve selected dates, category, and reason on failure
+        Alert.alert(
+          res.tableMissing ? 'Server Persistence Unavailable' : 'Leave Submission Failed',
+          res.error || 'Unable to save your leave application. Please try again.'
+        );
+      }
+    } catch (err: any) {
+      Alert.alert(
+        'Leave Submission Failed',
+        err?.message || 'Unexpected error while submitting leave application.'
+      );
+    } finally {
+      setSubmittingLeave(false);
+    }
+  };
+
+  const handleReviewApplication = async (appId: string, decision: 'APPROVED' | 'REJECTED') => {
+    if (reviewingId) return;
+    setReviewingId(appId);
+    try {
+      const res = await SupabaseDbService.reviewLeaveApplication(appId, decision);
+      if (res.ok) {
+        await loadLeaveData();
+        Alert.alert(`Application ${decision}`, `Leave application has been marked ${decision}.`);
+      } else {
+        Alert.alert('Review Failed', res.error || 'Unable to update leave application.');
+      }
+    } finally {
+      setReviewingId(null);
+    }
   };
 
   const calendarDays = getCalendarDaysGrid(pickerYear, pickerMonth0);
@@ -1920,6 +1993,11 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 </Text>
                 <Ionicons name="calendar-outline" size={18} color="#2563EB" />
               </TouchableOpacity>
+              {calculateLeaveDays(startDate, endDate) > 0 ? (
+                <Text style={{ fontSize: 11, color: '#2563EB', fontWeight: '700', marginTop: 4 }}>
+                  Duration: {calculateLeaveDays(startDate, endDate)} day(s)
+                </Text>
+              ) : null}
               {validationErrors.endDateError ? (
                 <Text style={{ fontSize: 11, color: '#DC2626', marginTop: 3 }}>{validationErrors.endDateError}</Text>
               ) : null}
@@ -2019,13 +2097,82 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
       {/* Recent Activity Modal */}
       <Modal visible={recentModalVisible} transparent animationType="fade">
         <View style={styles.modalOverlay}>
-          <View style={styles.createModalBox}>
-            <Text style={styles.modalHeaderTitle}>Recent Leave Log</Text>
-            <View style={{ marginVertical: 14 }}>
-              <Text style={{ fontSize: 12, color: '#64748B', lineHeight: 18 }}>
-                No leave application history is available yet because the `leave_applications` table has not been provisioned in Supabase.
-              </Text>
-            </View>
+          <View style={[styles.createModalBox, { maxHeight: '85%' }]}>
+            <Text style={styles.modalHeaderTitle}>Leave Applications History</Text>
+            {loadingApplications ? (
+              <View style={{ padding: 20, alignItems: 'center' }}>
+                <ActivityIndicator size="small" color="#2563EB" />
+                <Text style={{ fontSize: 12, color: '#64748B', marginTop: 6 }}>Loading applications...</Text>
+              </View>
+            ) : appsError ? (
+              <View style={{ marginVertical: 14 }}>
+                <Text style={{ fontSize: 12, color: '#DC2626', lineHeight: 18 }}>{appsError}</Text>
+              </View>
+            ) : leaveApplications.length === 0 ? (
+              <View style={{ marginVertical: 14 }}>
+                <Text style={{ fontSize: 12, color: '#64748B', lineHeight: 18 }}>
+                  No leave applications have been submitted yet.
+                </Text>
+              </View>
+            ) : (
+              <ScrollView style={{ maxHeight: 340, marginVertical: 10 }}>
+                {leaveApplications.map((app) => {
+                  const isOwn = resolveCanonicalEmployeeId(app.employee_id || app.employee_code) === resolveCanonicalEmployeeId(currentUser);
+                  const badgeBg =
+                    app.status === 'APPROVED'
+                      ? '#DCFCE7'
+                      : app.status === 'REJECTED'
+                      ? '#FEE2E2'
+                      : app.status === 'CANCELLED'
+                      ? '#F1F5F9'
+                      : '#FEF3C7';
+                  const badgeColor =
+                    app.status === 'APPROVED'
+                      ? '#15803D'
+                      : app.status === 'REJECTED'
+                      ? '#B91C1C'
+                      : app.status === 'CANCELLED'
+                      ? '#475569'
+                      : '#B45309';
+                  return (
+                    <View key={app.id} style={[styles.dcrVisitCard, { paddingBottom: 8 }]}>
+                      <View style={styles.dcrVisitTopRow}>
+                        <Text style={styles.dcrVisitCustomer}>{app.leave_type_label} ({app.total_days}d)</Text>
+                        <View style={[styles.dcrStatusBadge, { backgroundColor: badgeBg }]}>
+                          <Text style={[styles.dcrStatusText, { color: badgeColor }]}>{app.status}</Text>
+                        </View>
+                      </View>
+                      {isManager && !isOwn ? (
+                        <Text style={styles.dcrFieldLine}>Employee: <Text style={styles.dcrFieldVal}>{app.employee_name || app.employee_code}</Text></Text>
+                      ) : null}
+                      <Text style={styles.dcrFieldLine}>Dates: <Text style={styles.dcrFieldVal}>{formatReadableDate(app.start_date)} – {formatReadableDate(app.end_date)}</Text></Text>
+                      <Text style={styles.dcrNotesLine}>Reason: {app.reason}</Text>
+                      {app.review_remarks ? (
+                        <Text style={styles.dcrNotesLine}>Review Note: {app.review_remarks}</Text>
+                      ) : null}
+                      {isManager && !isOwn && app.status === 'PENDING' ? (
+                        <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                          <TouchableOpacity
+                            style={{ flex: 1, backgroundColor: '#16A34A', paddingVertical: 6, borderRadius: 6, alignItems: 'center' }}
+                            disabled={reviewingId === app.id}
+                            onPress={() => handleReviewApplication(app.id, 'APPROVED')}
+                          >
+                            <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '700' }}>Approve</Text>
+                          </TouchableOpacity>
+                          <TouchableOpacity
+                            style={{ flex: 1, backgroundColor: '#DC2626', paddingVertical: 6, borderRadius: 6, alignItems: 'center' }}
+                            disabled={reviewingId === app.id}
+                            onPress={() => handleReviewApplication(app.id, 'REJECTED')}
+                          >
+                            <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '700' }}>Reject</Text>
+                          </TouchableOpacity>
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </ScrollView>
+            )}
             <TouchableOpacity style={styles.detailCloseBtn} onPress={() => setRecentModalVisible(false)}>
               <Text style={styles.detailCloseBtnText}>Close</Text>
             </TouchableOpacity>

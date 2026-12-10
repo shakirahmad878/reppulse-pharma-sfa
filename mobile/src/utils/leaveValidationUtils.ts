@@ -38,6 +38,30 @@ export function mapLeaveCategoryCode(leaveTypeLabel?: string | null): LeaveCateg
   return 'CL';
 }
 
+export function getLeaveYearForDate(isoDate?: string | null): number | null {
+  if (!isValidIsoDateStr(isoDate)) return null;
+  const [y, m] = isoDate!.split('-').map(Number);
+  return m >= 4 ? y : y - 1;
+}
+
+export function formatFinancialYearLabel(fyStartYear: number): string {
+  return `${fyStartYear}-${fyStartYear + 1}`;
+}
+
+export function getCurrentLeaveYearIST(now: Date = new Date()): number {
+  const istMs = now.getTime() + 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(istMs);
+  const y = istDate.getUTCFullYear();
+  const m = istDate.getUTCMonth() + 1;
+  return m >= 4 ? y : y - 1;
+}
+
+export function isClosedFinancialYearApplication(startDate?: string | null, now: Date = new Date()): boolean {
+  const appFy = getLeaveYearForDate(startDate);
+  if (appFy === null) return false;
+  return appFy < getCurrentLeaveYearIST(now);
+}
+
 export function calculateLeaveDays(startDate?: string | null, endDate?: string | null): number {
   if (!isValidIsoDateStr(startDate) || !isValidIsoDateStr(endDate)) return 0;
   const [sy, sm, sd] = startDate!.split('-').map(Number);
@@ -77,6 +101,7 @@ export function validateLeaveApplication(input: {
   startDate?: string | null;
   endDate?: string | null;
   reason?: string | null;
+  now?: Date;
 }): LeaveValidationResult {
   const start = (input.startDate || '').trim();
   const end = (input.endDate || '').trim();
@@ -95,6 +120,19 @@ export function validateLeaveApplication(input: {
   if (!startDateError && !endDateError && end < start) {
     endDateError = 'End Date cannot be earlier than Start Date.';
   }
+
+  if (!startDateError && !endDateError) {
+    const startFy = getLeaveYearForDate(start);
+    const endFy = getLeaveYearForDate(end);
+    const currentFy = getCurrentLeaveYearIST(input.now);
+
+    if (startFy !== null && endFy !== null && startFy !== endFy) {
+      endDateError = `Leave cannot cross financial years (${formatFinancialYearLabel(startFy)} to ${formatFinancialYearLabel(endFy)}). Please submit two separate applications.`;
+    } else if (startFy !== null && startFy > currentFy) {
+      startDateError = `Applications for future financial year ${formatFinancialYearLabel(startFy)} cannot be submitted before April 1.`;
+    }
+  }
+
   if (!trimmedReason) {
     reasonError = 'Please enter a valid reason for leave (cannot be empty).';
   }

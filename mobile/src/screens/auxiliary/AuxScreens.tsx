@@ -59,8 +59,11 @@ import {
   AttendanceDashboardFilters,
 } from '../../utils/attendanceDashboardUtils';
 import {
+  formatFinancialYearLabel,
   formatReadableDate,
   getCalendarDaysGrid,
+  getLeaveYearForDate,
+  isClosedFinancialYearApplication,
   validateLeaveApplication,
   mapLeaveCategoryCode,
   calculateLeaveDays,
@@ -1723,6 +1726,7 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [recentModalVisible, setRecentModalVisible] = useState(false);
   const [leaveBalances, setLeaveBalances] = useState<any[]>([]);
   const [loadingBalances, setLoadingBalances] = useState(true);
+  const [balancesError, setBalancesError] = useState<string | null>(null);
   const [leaveApplications, setLeaveApplications] = useState<any[]>([]);
   const [loadingApplications, setLoadingApplications] = useState(true);
   const [appsError, setAppsError] = useState<string | null>(null);
@@ -1732,6 +1736,7 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [endDate, setEndDate] = useState<string>(getBusinessDateStr());
   const [submittingLeave, setSubmittingLeave] = useState(false);
   const [reviewingId, setReviewingId] = useState<string | null>(null);
+  const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [validationErrors, setValidationErrors] = useState<{
     startDateError?: string;
     endDateError?: string;
@@ -1752,14 +1757,22 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const loadLeaveData = async () => {
     setLoadingBalances(true);
     setLoadingApplications(true);
+    setBalancesError(null);
     setAppsError(null);
     try {
       const empCode = currentUser?.employeeCode || currentUser?.id || '';
-      const [live, appsRes] = await Promise.all([
-        empCode ? SupabaseDbService.fetchLeaveBalances(empCode) : Promise.resolve(null),
+      const [balRes, appsRes] = await Promise.all([
+        empCode
+          ? SupabaseDbService.fetchLeaveBalances(empCode)
+          : Promise.resolve({ ok: false, data: [], error: 'Missing employee session.' }),
         SupabaseDbService.fetchLeaveApplications(isManager ? 'ALL' : empCode),
       ]);
-      setLeaveBalances(Array.isArray(live) ? live : []);
+      if (balRes.ok) {
+        setLeaveBalances(balRes.data);
+      } else {
+        setLeaveBalances([]);
+        setBalancesError(balRes.error || 'Unable to load live leave balances.');
+      }
       if (appsRes.ok) {
         setLeaveApplications(appsRes.data);
       } else {
@@ -1769,6 +1782,7 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     } catch {
       setLeaveBalances([]);
       setLeaveApplications([]);
+      setBalancesError('Unable to load live leave balances from server.');
       setAppsError('Unable to load leave data from server.');
     } finally {
       setLoadingBalances(false);
@@ -1895,6 +1909,22 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
   };
 
+  const handleCancelApplication = async (appId: string) => {
+    if (cancellingId) return;
+    setCancellingId(appId);
+    try {
+      const res = await SupabaseDbService.cancelLeaveApplication(appId);
+      if (res.ok) {
+        await loadLeaveData();
+        Alert.alert('Application Cancelled', 'Your pending leave application has been cancelled.');
+      } else {
+        Alert.alert('Cancellation Failed', res.error || 'Unable to cancel leave application.');
+      }
+    } finally {
+      setCancellingId(null);
+    }
+  };
+
   const calendarDays = getCalendarDaysGrid(pickerYear, pickerMonth0);
 
   return (
@@ -1912,6 +1942,12 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
             <View style={{ padding: 20, alignItems: 'center' }}>
               <ActivityIndicator size="small" color="#2563EB" />
               <Text style={{ fontSize: 12, color: '#64748B', marginTop: 6 }}>Loading live leave balances...</Text>
+            </View>
+          ) : balancesError ? (
+            <View style={{ padding: 18, alignItems: 'center' }}>
+              <Text style={{ fontSize: 12, color: '#DC2626', textAlign: 'center' }}>
+                {balancesError}
+              </Text>
             </View>
           ) : leaveBalances.length === 0 ? (
             <View style={{ padding: 18, alignItems: 'center' }}>
@@ -2150,15 +2186,33 @@ export const LeavesScreen: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                       {app.review_remarks ? (
                         <Text style={styles.dcrNotesLine}>Review Note: {app.review_remarks}</Text>
                       ) : null}
+                      {app.status === 'PENDING' && isClosedFinancialYearApplication(app.start_date) ? (
+                        <Text style={{ fontSize: 11, color: '#B45309', marginTop: 4, lineHeight: 16 }}>
+                          Belongs to closed financial year {formatFinancialYearLabel(getLeaveYearForDate(app.start_date) || 0)} and can no longer be approved. Submit a new application in the active financial year.
+                        </Text>
+                      ) : null}
+                      {isOwn && app.status === 'PENDING' ? (
+                        <TouchableOpacity
+                          style={{ marginTop: 8, backgroundColor: '#64748B', paddingVertical: 6, borderRadius: 6, alignItems: 'center' }}
+                          disabled={cancellingId === app.id}
+                          onPress={() => handleCancelApplication(app.id)}
+                        >
+                          <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '700' }}>
+                            {cancellingId === app.id ? 'Cancelling...' : 'Cancel Application'}
+                          </Text>
+                        </TouchableOpacity>
+                      ) : null}
                       {isManager && !isOwn && app.status === 'PENDING' ? (
                         <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                          <TouchableOpacity
-                            style={{ flex: 1, backgroundColor: '#16A34A', paddingVertical: 6, borderRadius: 6, alignItems: 'center' }}
-                            disabled={reviewingId === app.id}
-                            onPress={() => handleReviewApplication(app.id, 'APPROVED')}
-                          >
-                            <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '700' }}>Approve</Text>
-                          </TouchableOpacity>
+                          {!isClosedFinancialYearApplication(app.start_date) ? (
+                            <TouchableOpacity
+                              style={{ flex: 1, backgroundColor: '#16A34A', paddingVertical: 6, borderRadius: 6, alignItems: 'center' }}
+                              disabled={reviewingId === app.id}
+                              onPress={() => handleReviewApplication(app.id, 'APPROVED')}
+                            >
+                              <Text style={{ color: '#FFFFFF', fontSize: 11, fontWeight: '700' }}>Approve</Text>
+                            </TouchableOpacity>
+                          ) : null}
                           <TouchableOpacity
                             style={{ flex: 1, backgroundColor: '#DC2626', paddingVertical: 6, borderRadius: 6, alignItems: 'center' }}
                             disabled={reviewingId === app.id}

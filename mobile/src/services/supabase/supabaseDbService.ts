@@ -2912,29 +2912,52 @@ export class SupabaseDbService {
     return [];
   }
 
-  public static async fetchLeaveBalances(employeeCode: string): Promise<any> {
-    if (!this.isConnected()) return null;
+  public static async fetchLeaveBalances(employeeCode: string): Promise<{
+    ok: boolean;
+    data: { type: string; code: 'CL' | 'EL' | 'SL'; available: number; total: number }[];
+    error?: string;
+  }> {
+    if (!this.isConnected()) {
+      return { ok: false, data: [], error: 'Offline: unable to reach Supabase for live leave balances.' };
+    }
     try {
       const clean = (employeeCode || '').trim().toUpperCase();
-      const res = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/leave_balances?employee_code=eq.${encodeURIComponent(clean)}&limit=1`, {
+      const normalizedCode = (clean.startsWith('USR-') ? clean.slice(4) : clean);
+      const res = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/leave_balances?employee_code=eq.${encodeURIComponent(normalizedCode)}&limit=1`, {
         method: 'GET',
         headers: await this.getHeaders(),
       });
-      if (res.ok) {
-        const list = await res.json();
-        if (list && list.length > 0) {
-          const lb = list[0];
-          return [
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return {
+          ok: false,
+          data: [],
+          error: res.status === 403
+            ? 'Permission denied when reading leave balances.'
+            : `Failed to load leave balances (HTTP ${res.status}): ${errText || 'Server error'}`,
+        };
+      }
+      const list = await res.json();
+      if (Array.isArray(list) && list.length > 0) {
+        const lb = list[0];
+        return {
+          ok: true,
+          data: [
             { type: 'Casual Leave(CL)', code: 'CL', available: lb.casual_leave_available, total: lb.casual_leave_total },
             { type: 'Earn Leave(EL)', code: 'EL', available: lb.earned_leave_available, total: lb.earned_leave_total },
             { type: 'Sick Leave(SL)', code: 'SL', available: lb.sick_leave_available, total: lb.sick_leave_total },
-          ];
-        }
+          ],
+        };
       }
-    } catch (err) {
+      return { ok: true, data: [] };
+    } catch (err: any) {
       console.warn('[Supabase] fetchLeaveBalances error:', err);
+      return {
+        ok: false,
+        data: [],
+        error: err?.message || 'Network error while fetching leave balances.',
+      };
     }
-    return null;
   }
 
   public static async fetchLeaveApplications(employeeIdOrCode?: string): Promise<{
@@ -2950,7 +2973,7 @@ export class SupabaseDbService {
       let url = `${SUPABASE_CONFIG.url}/rest/v1/leave_applications?order=submitted_at.desc&limit=100`;
       if (employeeIdOrCode && employeeIdOrCode !== 'ALL') {
         const canonical = resolveCanonicalEmployeeId(employeeIdOrCode);
-        const codeClean = canonical.startsWith('usr-') ? canonical.replace('usr-', '').toUpperCase() : canonical;
+        const codeClean = (canonical.startsWith('usr-') ? canonical.replace('usr-', '') : canonical).toUpperCase();
         url += `&or=(employee_id.eq.${encodeURIComponent(canonical)},employee_code.eq.${encodeURIComponent(codeClean)})`;
       }
       const res = await fetch(url, {
@@ -3087,8 +3110,6 @@ export class SupabaseDbService {
           body: JSON.stringify({
             status: decision,
             reviewed_by_employee_id: reviewerId,
-            reviewed_by_name: reviewer.name || reviewer.employeeCode,
-            reviewed_at: new Date().toISOString(),
             review_remarks: (reviewRemarks || '').trim() || null,
           }),
         }
@@ -3132,6 +3153,11 @@ export class SupabaseDbService {
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         return { ok: false, error: `Cancel failed (HTTP ${res.status}): ${errText}` };
+      }
+      const updated = await res.json().catch(() => []);
+      const record = Array.isArray(updated) ? updated[0] : updated;
+      if (!record) {
+        return { ok: false, error: 'Application could not be cancelled (already reviewed or unauthorized).' };
       }
       return { ok: true };
     } catch (err: any) {

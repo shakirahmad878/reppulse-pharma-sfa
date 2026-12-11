@@ -10,6 +10,7 @@ export type RecoveryTrigger = 'STARTUP' | 'FOREGROUND_RESUME' | 'NETWORK_RESTORE
 export class TelemetryRecoveryManager {
   private static isRecovering = false;
   private static recoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private static onDemandPollTimer: ReturnType<typeof setInterval> | null = null;
 
   public static async recoverTrackingAndFlush(
     trigger: RecoveryTrigger
@@ -120,26 +121,48 @@ export class TelemetryRecoveryManager {
     }
   }
 
+  /**
+   * Starts deduplicated foreground monitors:
+   * - Telemetry offline queue flush every 120s
+   * - On-demand manager GPS request polling every 10s while app is active/foregrounded
+   *
+   * Android Limitation Note: When the app is force-stopped / terminated by the user or OS,
+   * JavaScript timers do not run. Without a native push notification (FCM) wake-up channel,
+   * queued requests are processed on the next 15-minute background task wakeup (if alive)
+   * or immediately upon foreground resume / app launch.
+   */
   public static startForegroundConnectivityMonitor(): void {
-    if (this.recoveryTimer) return;
-    this.recoveryTimer = setInterval(async () => {
-      try {
-        const stats = await TelemetryQueue.getStats();
-        if (stats.pending > 0 && SupabaseDbService.isConnected()) {
-          await BackgroundTelemetryManager.flushTelemetryQueue().catch(() => {});
-        }
-        const user = AuthService.getCurrentUser();
-        if (user && SupabaseDbService.isConnected()) {
-          await BackgroundTelemetryManager.processPendingLocationRequest().catch(() => {});
-        }
-      } catch {}
-    }, 120_000);
+    if (!this.recoveryTimer) {
+      this.recoveryTimer = setInterval(async () => {
+        try {
+          const stats = await TelemetryQueue.getStats();
+          if (stats.pending > 0 && SupabaseDbService.isConnected()) {
+            await BackgroundTelemetryManager.flushTelemetryQueue().catch(() => {});
+          }
+        } catch {}
+      }, 120_000);
+    }
+
+    if (!this.onDemandPollTimer) {
+      this.onDemandPollTimer = setInterval(async () => {
+        try {
+          const user = AuthService.getCurrentUser();
+          if (user && SupabaseDbService.isConnected()) {
+            await BackgroundTelemetryManager.processPendingLocationRequest().catch(() => {});
+          }
+        } catch {}
+      }, 10_000);
+    }
   }
 
   public static stopForegroundConnectivityMonitor(): void {
     if (this.recoveryTimer) {
       clearInterval(this.recoveryTimer);
       this.recoveryTimer = null;
+    }
+    if (this.onDemandPollTimer) {
+      clearInterval(this.onDemandPollTimer);
+      this.onDemandPollTimer = null;
     }
   }
 }

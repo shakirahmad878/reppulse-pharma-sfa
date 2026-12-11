@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -17,7 +17,7 @@ import { colors, spacing, radius } from '../../constants/theme';
 import { Header } from '../../components/common/Header';
 import { Card } from '../../components/common/Card';
 import { Badge } from '../../components/common/Badge';
-import { UserProfile, LocationTelemetryRecord } from '../../types';
+import { UserProfile, LocationTelemetryRecord, LocationRequestRecord } from '../../types';
 import { SupabaseDbService, FleetLiveLocationItem } from '../../services/supabase/supabaseDbService';
 import { AuthService } from '../../services/authService';
 import { LocationService } from '../../services/location/locationService';
@@ -48,6 +48,10 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
   const [loadingFleet, setLoadingFleet] = useState(true);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [requestingFresh, setRequestingFresh] = useState(false);
+  const [activePingRequest, setActivePingRequest] = useState<LocationRequestRecord | null>(null);
+  const [pingElapsedSec, setPingElapsedSec] = useState(0);
+  const [pingTimedOut, setPingTimedOut] = useState(false);
+  const pingPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   // Manager Device Location (for Great-Circle Haversine distance)
@@ -162,7 +166,13 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
       }
     }, 30000);
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      if (pingPollRef.current) {
+        clearInterval(pingPollRef.current);
+        pingPollRef.current = null;
+      }
+    };
   }, [acquireManagerLocation, fetchFleetData, fetchDetailData, selectedEmp, viewMode]);
 
   // Handle Switch to Single Rep Detail
@@ -177,7 +187,7 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
     }
   };
 
-  // On-Demand Satellite Ping
+  // On-Demand Satellite Ping with Full Server-Controlled Lifecycle Tracking
   const handleRequestFreshGps = async () => {
     if (!selectedEmp) return;
 
@@ -189,7 +199,15 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
       return;
     }
 
+    if (pingPollRef.current) {
+      clearInterval(pingPollRef.current);
+      pingPollRef.current = null;
+    }
+
     setRequestingFresh(true);
+    setPingTimedOut(false);
+    setPingElapsedSec(0);
+
     try {
       const currentUser = AuthService.getCurrentUser();
       const requestedBy = currentUser?.name || 'Manager';
@@ -197,32 +215,79 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
 
       const req = await SupabaseDbService.createLocationRequest(empKey, requestedBy);
       if (!req || !req.id) {
-        Alert.alert('Request Notice', 'Location request dispatched to MR terminal. Awaiting response.');
         setRequestingFresh(false);
+        Alert.alert(
+          'Request Failed',
+          'Could not create a tracked GPS request in Supabase. Check connectivity and manager permissions.'
+        );
         return;
       }
 
-      // Poll for 12 seconds
-      let attempts = 0;
-      const pollTimer = setInterval(async () => {
-        attempts++;
-        if (attempts > 6) {
-          clearInterval(pollTimer);
-          setRequestingFresh(false);
-          await fetchDetailData(selectedEmp);
-          Alert.alert(
-            'Request Queued 🛰️',
-            `Ping sent to ${selectedEmp.name}'s Android device. Showing latest confirmed coordinates while device acquires satellite lock.`
-          );
-          return;
-        }
+      setActivePingRequest(req);
+      const startedAtMs = Date.now();
+      const TERMINAL_FAILURE_STATES = new Set([
+        'DEVICE_OFFLINE',
+        'PERMISSION_DENIED',
+        'LOCATION_SERVICES_DISABLED',
+        'GPS_TIMEOUT',
+        'UPLOAD_FAILED',
+        'REQUEST_EXPIRED',
+        'FAILED',
+        'EXPIRED',
+      ]);
+
+      pingPollRef.current = setInterval(async () => {
+        const elapsed = Math.floor((Date.now() - startedAtMs) / 1000);
+        setPingElapsedSec(elapsed);
 
         const polled = await SupabaseDbService.pollLocationRequest(req.id!);
-        if (polled && polled.status === 'COMPLETED') {
-          clearInterval(pollTimer);
+        if (polled) {
+          setActivePingRequest(polled);
+
+          if (polled.status === 'COMPLETED') {
+            if (pingPollRef.current) {
+              clearInterval(pingPollRef.current);
+              pingPollRef.current = null;
+            }
+            setRequestingFresh(false);
+            await fetchDetailData(selectedEmp);
+            Alert.alert(
+              'Fresh GPS Acquired ✅',
+              `Verified satellite fix persisted for ${selectedEmp.name} (±${Math.round(
+                polled.accuracy_meters || 0
+              )}m).`
+            );
+            return;
+          }
+
+          if (TERMINAL_FAILURE_STATES.has(polled.status)) {
+            if (pingPollRef.current) {
+              clearInterval(pingPollRef.current);
+              pingPollRef.current = null;
+            }
+            setRequestingFresh(false);
+            await fetchDetailData(selectedEmp);
+            Alert.alert(
+              `GPS Refresh Failed (${polled.status})`,
+              polled.failure_reason || polled.error_message || `Device reported ${polled.status}.`
+            );
+            return;
+          }
+        }
+
+        // Timeout after 45 seconds without device completion
+        if (elapsed >= 45) {
+          if (pingPollRef.current) {
+            clearInterval(pingPollRef.current);
+            pingPollRef.current = null;
+          }
           setRequestingFresh(false);
+          setPingTimedOut(true);
           await fetchDetailData(selectedEmp);
-          Alert.alert('Fresh GPS Acquired ✅', `Received real-time satellite fix from ${selectedEmp.name}'s device.`);
+          Alert.alert(
+            'GPS Request Timed Out (45s)',
+            `Latest status: ${polled?.status || req.status}. Showing last known coordinates. If the employee app is offline or terminated, it cannot acquire a live fix until reopened.`
+          );
         }
       }, 2000);
     } catch (err: any) {
@@ -627,7 +692,8 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
                   {singleTelemetry?.latitude !== null && singleTelemetry?.longitude !== null ? (
                     <View style={styles.mapFloatingInfo}>
                       <Text style={styles.floatingCoords}>
-                        📍 {singleTelemetry?.latitude?.toFixed(5)}° N, {singleTelemetry?.longitude?.toFixed(5)}° E
+                        {singleTelemetry?.locationStatus === 'LIVE' ? '📍 LIVE: ' : '📍 Last Known Location: '}
+                        {singleTelemetry?.latitude?.toFixed(5)}° N, {singleTelemetry?.longitude?.toFixed(5)}° E
                       </Text>
                       <Text style={styles.floatingAccuracy}>
                         Accuracy: &plusmn;{singleTelemetry?.accuracy ? Math.round(singleTelemetry.accuracy) : 6}m
@@ -646,6 +712,28 @@ export const LiveLocationMapScreen: React.FC<LiveLocationMapScreenProps> = ({
                     </View>
                   )}
                 </View>
+
+                {activePingRequest && (
+                  <View style={styles.pingStatusBanner}>
+                    <Text style={styles.pingStatusTitle}>
+                      Ping Status: {pingTimedOut ? `TIMEOUT (${activePingRequest.status})` : activePingRequest.status} • {pingElapsedSec}s elapsed
+                    </Text>
+                    {activePingRequest.failure_reason ? (
+                      <Text style={styles.pingStatusSub}>{activePingRequest.failure_reason}</Text>
+                    ) : activePingRequest.status === 'COMPLETED' && activePingRequest.captured_at ? (
+                      <Text style={styles.pingStatusSub}>
+                        Captured {getBusinessTimeStr(new Date(activePingRequest.captured_at))} IST • Uploaded{' '}
+                        {activePingRequest.uploaded_at
+                          ? `${getBusinessTimeStr(new Date(activePingRequest.uploaded_at))} IST`
+                          : 'just now'}
+                      </Text>
+                    ) : (
+                      <Text style={styles.pingStatusSub}>
+                        Request ID: {activePingRequest.id?.slice(0, 8)} • Queued is not delivered; waiting for device telemetry persistence.
+                      </Text>
+                    )}
+                  </View>
+                )}
 
                 {/* Map Action Buttons */}
                 <View style={styles.mapActionRow}>
@@ -799,6 +887,24 @@ const styles = StyleSheet.create({
   scrollContent: {
     padding: spacing.md,
     paddingBottom: spacing.xxl,
+  },
+  pingStatusBanner: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: radius.md,
+    backgroundColor: '#F1F5F9',
+    borderWidth: 1,
+    borderColor: '#CBD5E1',
+  },
+  pingStatusTitle: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0F172A',
+  },
+  pingStatusSub: {
+    fontSize: 11,
+    color: '#475569',
+    marginTop: 2,
   },
   viewModeToggleRow: {
     flexDirection: 'row',

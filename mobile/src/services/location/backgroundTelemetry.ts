@@ -493,6 +493,29 @@ export class BackgroundTelemetryManager {
     }
   }
 
+  private static async acquireFreshGpsWithTimeout(
+    timeoutMs: number = 15_000
+  ): Promise<{ location: Location.LocationObject | null; timedOut: boolean }> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      const gpsPromise = Location.getCurrentPositionAsync({
+        accuracy: Location.Accuracy.High,
+      });
+      const timeoutPromise = new Promise<'TIMEOUT'>((resolve) => {
+        timer = setTimeout(() => resolve('TIMEOUT'), timeoutMs);
+      });
+      const winner = await Promise.race([gpsPromise, timeoutPromise]);
+      if (winner === 'TIMEOUT') {
+        return { location: null, timedOut: true };
+      }
+      return { location: winner, timedOut: false };
+    } catch {
+      return { location: null, timedOut: false };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   public static async processPendingLocationRequest(): Promise<void> {
     if (this.isProcessingOnDemand) return;
     this.isProcessingOnDemand = true;
@@ -509,9 +532,81 @@ export class BackgroundTelemetryManager {
       const pending = await SupabaseDbService.getPendingLocationRequests(empId);
       if (!pending || pending.length === 0) return;
 
-      const freshLoc = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.High,
-      }).catch(() => null);
+      // Process only the newest non-expired request; expire any older superseded requests cleanly
+      const nowMs = Date.now();
+      const [latestReq, ...olderReqs] = pending;
+      for (const oldReq of olderReqs) {
+        if (oldReq.id) {
+          await SupabaseDbService.updateLocationRequestLifecycle(oldReq.id, 'REQUEST_EXPIRED', {
+            failure_reason: 'Superseded by newer location request',
+            error_message: 'Superseded by newer location request',
+          }).catch(() => {});
+        }
+      }
+
+      const req = latestReq;
+      if (!req?.id) return;
+
+      const isExpired = () =>
+        Boolean(req.expires_at && Date.now() > new Date(req.expires_at).getTime());
+
+      if (isExpired() || (req.requested_at && nowMs - new Date(req.requested_at).getTime() > 5 * 60 * 1000)) {
+        await SupabaseDbService.updateLocationRequestLifecycle(req.id, 'REQUEST_EXPIRED', {
+          failure_reason: 'Request expired before device processing',
+          error_message: 'Request expired before device processing',
+        });
+        return;
+      }
+
+      // 1. Mark DELIVERED -> ACKNOWLEDGED
+      await SupabaseDbService.updateLocationRequestLifecycle(req.id, 'DELIVERED', {
+        device_id: session.employeeCode || empId,
+      });
+      await SupabaseDbService.updateLocationRequestLifecycle(req.id, 'ACKNOWLEDGED', {
+        device_id: session.employeeCode || empId,
+      });
+
+      // 2. Check permissions & GPS location services before acquisition
+      const permSnapshot = await LocationPermissionManager.checkPermissions();
+      if (!permSnapshot.foregroundGranted) {
+        await SupabaseDbService.respondToLocationRequest(
+          req.id,
+          undefined,
+          'Location permission denied on employee device',
+          'PERMISSION_DENIED'
+        );
+        return;
+      }
+      if (!permSnapshot.locationServicesEnabled) {
+        await SupabaseDbService.respondToLocationRequest(
+          req.id,
+          undefined,
+          'GPS / Location Services are turned off on employee device',
+          'LOCATION_SERVICES_DISABLED'
+        );
+        return;
+      }
+      if (!SupabaseDbService.isConnected()) {
+        await SupabaseDbService.respondToLocationRequest(
+          req.id,
+          undefined,
+          'Employee device went offline before GPS acquisition',
+          'DEVICE_OFFLINE'
+        );
+        return;
+      }
+
+      // 3. Mark ACQUIRING_LOCATION & request fresh hardware GPS fix (never substitute cached coordinates)
+      await SupabaseDbService.updateLocationRequestLifecycle(req.id, 'ACQUIRING_LOCATION');
+      const { location: freshLoc, timedOut } = await this.acquireFreshGpsWithTimeout(15_000);
+
+      if (isExpired()) {
+        await SupabaseDbService.updateLocationRequestLifecycle(req.id, 'REQUEST_EXPIRED', {
+          failure_reason: 'Request expired during GPS acquisition',
+          error_message: 'Request expired during GPS acquisition',
+        });
+        return;
+      }
 
       const validation = validateCapturedLocation(freshLoc, {
         maxAgeMs: TELEMETRY_THRESHOLDS.MAX_FRESH_FIX_AGE_MS,
@@ -519,14 +614,32 @@ export class BackgroundTelemetryManager {
         rejectStale: true,
       });
 
-      if (!freshLoc || !validation.valid || !validation.capturedAtIso) {
+      if (!freshLoc || timedOut || !validation.valid || !validation.capturedAtIso) {
+        const reason = timedOut
+          ? 'GPS acquisition timed out after 15s waiting for satellite lock'
+          : validation.reason || 'Fresh GPS fix unavailable (stale/cached fix rejected)';
+        await SupabaseDbService.respondToLocationRequest(req.id, undefined, reason, 'GPS_TIMEOUT');
         return;
       }
 
+      // Reject fixes captured before the request was issued (beyond 10s clock-skew tolerance)
+      const fixMs = new Date(validation.capturedAtIso).getTime();
+      const reqMs = req.requested_at ? new Date(req.requested_at).getTime() : 0;
+      if (reqMs > 0 && fixMs + 10_000 < reqMs) {
+        await SupabaseDbService.respondToLocationRequest(
+          req.id,
+          undefined,
+          'Device returned a cached fix predating the request; fresh GPS required',
+          'GPS_TIMEOUT'
+        );
+        return;
+      }
+
+      // 4. Upload correlated telemetry first; only mark COMPLETED after confirmed server persistence
       const workSession = await resolveActiveWorkSession(empId);
       const deterministicId = buildDeterministicTelemetryUuid(
         empId,
-        workSession?.attendanceId || 'on_demand',
+        `${workSession?.attendanceId || 'on_demand'}|${req.id}`,
         validation.capturedAtIso
       );
 
@@ -536,6 +649,7 @@ export class BackgroundTelemetryManager {
         user_id: session.id,
         attendance_id: workSession?.attendanceId,
         tracking_session_id: workSession?.attendanceId,
+        request_id: req.id,
         latitude: freshLoc.coords.latitude,
         longitude: freshLoc.coords.longitude,
         accuracy_meters: freshLoc.coords.accuracy || 6,
@@ -544,17 +658,30 @@ export class BackgroundTelemetryManager {
         bearing_degrees: (freshLoc.coords as any).heading ?? undefined,
         battery_percentage: 90,
         provider: freshLoc.mocked ? 'mock' : 'fused',
+        is_mock_location: Boolean(freshLoc.mocked),
         source: 'MANAGER_REQUEST',
         recorded_at: validation.capturedAtIso,
       });
 
-      if (uploadRes.ok) {
-        for (const req of pending) {
-          if (req.id) {
-            await SupabaseDbService.respondToLocationRequest(req.id, deterministicId);
-          }
-        }
+      if (!uploadRes.ok) {
+        await SupabaseDbService.respondToLocationRequest(
+          req.id,
+          undefined,
+          uploadRes.error || 'Failed to upload fresh GPS telemetry',
+          'UPLOAD_FAILED'
+        );
+        return;
       }
+
+      if (isExpired()) {
+        await SupabaseDbService.updateLocationRequestLifecycle(req.id, 'REQUEST_EXPIRED', {
+          failure_reason: 'Request expired before completion confirmation',
+          error_message: 'Request expired before completion confirmation',
+        });
+        return;
+      }
+
+      await SupabaseDbService.respondToLocationRequest(req.id, deterministicId);
     } catch (err) {
       console.error('[ManagerLocationRequest] Request processing failed:', err);
     } finally {

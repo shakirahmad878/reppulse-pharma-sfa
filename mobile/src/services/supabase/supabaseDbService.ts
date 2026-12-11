@@ -813,6 +813,7 @@ export class SupabaseDbService {
         user_id: record.user_id || null,
         attendance_id: record.attendance_id || record.tracking_session_id || null,
         tracking_session_id: record.tracking_session_id || record.attendance_id || null,
+        request_id: record.request_id || null,
         latitude: record.latitude,
         longitude: record.longitude,
         accuracy_meters: record.accuracy_meters || 0,
@@ -974,22 +975,30 @@ export class SupabaseDbService {
   ): Promise<LocationRequestRecord | null> {
     if (!this.isConnected()) return null;
     try {
-      const payload = {
+      const currentUser = AuthService.getCurrentUser();
+      const nowMs = Date.now();
+      const payload: Record<string, any> = {
         employee_id: employeeIdOrCode,
         requested_by: requestedBy,
-        requested_at: new Date().toISOString(),
-        status: 'PENDING',
-        expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(),
+        requested_by_employee_id: currentUser?.id || null,
+        requested_at: new Date(nowMs).toISOString(),
+        status: 'QUEUED',
+        expires_at: new Date(nowMs + 2 * 60 * 1000).toISOString(),
       };
       const res = await fetch(`${SUPABASE_CONFIG.url}/rest/v1/location_requests`, {
         method: 'POST',
-        headers: await this.getHeaders(),
+        headers: {
+          ...(await this.getHeaders()),
+          Prefer: 'return=representation',
+        },
         body: JSON.stringify(payload),
       });
       if (res.ok) {
         const data = await res.json();
         return Array.isArray(data) ? data[0] : data;
       }
+      const errText = await res.text().catch(() => '');
+      console.warn('[Supabase] createLocationRequest rejected:', res.status, errText);
     } catch (err) {
       console.warn('[Supabase] createLocationRequest error:', err);
     }
@@ -1027,7 +1036,7 @@ export class SupabaseDbService {
 
       const now = new Date().toISOString();
       const res = await fetch(
-        `${SUPABASE_CONFIG.url}/rest/v1/location_requests?${queryFilter}&status=eq.PENDING&expires_at=gt.${encodeURIComponent(now)}&order=requested_at.desc`,
+        `${SUPABASE_CONFIG.url}/rest/v1/location_requests?${queryFilter}&status=in.(QUEUED,PENDING,DELIVERED,ACKNOWLEDGED,ACQUIRING_LOCATION,PROCESSING)&expires_at=gt.${encodeURIComponent(now)}&order=requested_at.desc`,
         { method: 'GET', headers: await this.getHeaders() }
       );
       if (res.ok) {
@@ -1039,19 +1048,61 @@ export class SupabaseDbService {
     return [];
   }
 
+  public static async updateLocationRequestLifecycle(
+    requestId: string,
+    status: LocationRequestRecord['status'],
+    patch?: Partial<LocationRequestRecord>
+  ): Promise<{ ok: boolean; record?: LocationRequestRecord; error?: string }> {
+    if (!this.isConnected()) return { ok: false, error: 'Offline' };
+    try {
+      const payload: Record<string, any> = {
+        status,
+        ...(patch || {}),
+      };
+      const res = await fetch(
+        `${SUPABASE_CONFIG.url}/rest/v1/location_requests?id=eq.${encodeURIComponent(requestId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            ...(await this.getHeaders()),
+            Prefer: 'return=representation',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        return { ok: false, error: `HTTP ${res.status}: ${errText}` };
+      }
+      const data = await res.json().catch(() => []);
+      const record = Array.isArray(data) ? data[0] : data;
+      return { ok: true, record };
+    } catch (err: any) {
+      return { ok: false, error: err?.message || 'Network error' };
+    }
+  }
+
   public static async respondToLocationRequest(
     requestId: string,
     locationId?: string,
-    errorMessage?: string
+    errorMessage?: string,
+    failureStatus: LocationRequestRecord['status'] = 'FAILED'
   ): Promise<boolean> {
     if (!this.isConnected()) return false;
     try {
-      const payload = {
-        status: errorMessage ? 'FAILED' : 'COMPLETED',
-        response_location_id: locationId || null,
-        responded_at: new Date().toISOString(),
-        error_message: errorMessage || null,
-      };
+      const payload: Record<string, any> = errorMessage
+        ? {
+            status: failureStatus,
+            failure_reason: errorMessage,
+            error_message: errorMessage,
+            responded_at: new Date().toISOString(),
+          }
+        : {
+            status: 'COMPLETED',
+            response_location_id: locationId || null,
+            is_cached_fallback: false,
+            responded_at: new Date().toISOString(),
+          };
       const res = await fetch(
         `${SUPABASE_CONFIG.url}/rest/v1/location_requests?id=eq.${encodeURIComponent(requestId)}`,
         {

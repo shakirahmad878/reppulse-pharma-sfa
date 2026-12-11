@@ -24,7 +24,7 @@ export const NetworkBanner: React.FC = () => {
           <Text style={styles.pendingText}>⚡ {totalPending} Offline Pending</Text>
         </View>
       ) : (
-        <Text style={styles.syncedText}>✓ All Data Synced</Text>
+        <Text style={styles.syncedText}>✓ Sync Queue Empty</Text>
       )}
     </View>
   );

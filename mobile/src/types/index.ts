@@ -445,6 +445,7 @@ export interface LocationTelemetryRecord {
   user_id?: string;
   attendance_id?: string;
   tracking_session_id?: string;
+  request_id?: string;
   latitude: number;
   longitude: number;
   accuracy_meters: number;
@@ -460,14 +461,42 @@ export interface LocationTelemetryRecord {
   sync_status?: string;
 }
 
+export type LocationRequestStatus =
+  | 'QUEUED'
+  | 'PENDING'
+  | 'DELIVERED'
+  | 'ACKNOWLEDGED'
+  | 'ACQUIRING_LOCATION'
+  | 'PROCESSING'
+  | 'COMPLETED'
+  | 'DEVICE_OFFLINE'
+  | 'PERMISSION_DENIED'
+  | 'LOCATION_SERVICES_DISABLED'
+  | 'GPS_TIMEOUT'
+  | 'UPLOAD_FAILED'
+  | 'REQUEST_EXPIRED'
+  | 'FAILED'
+  | 'EXPIRED';
+
 export interface LocationRequestRecord {
   id?: string;
   employee_id: string;
   requested_by: string;
+  requested_by_employee_id?: string;
+  device_id?: string;
   requested_at: string;
-  status: 'PENDING' | 'DELIVERED' | 'PROCESSING' | 'COMPLETED' | 'FAILED' | 'EXPIRED';
+  status: LocationRequestStatus;
   response_location_id?: string;
   responded_at?: string;
+  delivered_at?: string;
+  acknowledged_at?: string;
+  acquiring_started_at?: string;
+  completed_at?: string;
+  captured_at?: string;
+  uploaded_at?: string;
+  accuracy_meters?: number;
+  is_cached_fallback?: boolean;
+  failure_reason?: string;
   error_message?: string;
   expires_at?: string;
 }
